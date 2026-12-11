@@ -21,13 +21,18 @@ import {
   type UserRole,
 } from './server/auth.ts';
 import {
-  DB_CLIENT,
   db,
   ensureSystemSettingsRow,
+  exportJsonDatabaseSnapshot,
   generateCode,
+  getDatabaseDiagnostics,
   initDatabase,
+  initializeMysqlAndOptionallyActivate,
   nowUtcDatetime,
+  syncDualDatabases,
+  testMysqlConnection,
   todayUtcDate,
+  updateDatabaseConfiguration,
 } from './server/db.ts';
 import {
   deleteBrandingLogoFile,
@@ -329,6 +334,113 @@ app.delete(
     }
     await db.run(`UPDATE systemSettings SET logoFile = NULL, updatedAt = ? WHERE id = 1`, nowUtcDatetime());
     res.json(toPublicSettings(await getSystemSettingsRow()));
+  })
+);
+
+// ========================= ADMIN DUAL DATABASE CONFIGURATION =========================
+
+const mysqlConnParamsSchema = z.object({
+  mysqlHost: z.string().trim().min(1).max(160),
+  mysqlPort: z.coerce.number().int().min(1).max(65535),
+  mysqlUser: z.string().trim().min(1).max(100),
+  mysqlDatabase: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .regex(/^[a-zA-Z0-9_]+$/, 'Database name may only use letters, numbers, and underscores.'),
+  mysqlPassword: z.string().max(256).optional(),
+});
+
+app.get(
+  '/api/admin/database',
+  requireAuth,
+  requireRoles('Admin'),
+  asyncHandler(async (_req, res) => {
+    res.json(await getDatabaseDiagnostics());
+  })
+);
+
+app.post(
+  '/api/admin/database/test',
+  requireAuth,
+  requireRoles('Admin'),
+  asyncHandler(async (req, res) => {
+    try {
+      const d = mysqlConnParamsSchema.parse(req.body);
+      const result = await testMysqlConnection(d);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ ok: false, error: parseValidationError(err) });
+    }
+  })
+);
+
+app.post(
+  '/api/admin/database/init-mysql',
+  requireAuth,
+  requireRoles('Admin'),
+  asyncHandler(async (req, res) => {
+    const schema = mysqlConnParamsSchema.extend({
+      activateMode: z.enum(['dual', 'mysql', 'json']).optional(),
+    });
+    try {
+      const d = schema.parse(req.body);
+      const result = await initializeMysqlAndOptionallyActivate(d);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ ok: false, error: parseValidationError(err) });
+    }
+  })
+);
+
+app.post(
+  '/api/admin/database/config',
+  requireAuth,
+  requireRoles('Admin'),
+  asyncHandler(async (req, res) => {
+    const schema = mysqlConnParamsSchema.extend({
+      mode: z.enum(['dual', 'mysql', 'json']),
+      autoSyncJson: z.boolean().default(true),
+    });
+    try {
+      const d = schema.parse(req.body);
+      const result = await updateDatabaseConfiguration(d);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: parseValidationError(err) });
+    }
+  })
+);
+
+app.post(
+  '/api/admin/database/sync',
+  requireAuth,
+  requireRoles('Admin'),
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      direction: z.enum(['mysql-to-json', 'json-to-mysql']),
+    });
+    try {
+      const { direction } = schema.parse(req.body);
+      const result = await syncDualDatabases(direction);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: parseValidationError(err) });
+    }
+  })
+);
+
+app.get(
+  '/api/admin/database/export-json',
+  requireAuth,
+  requireRoles('Admin'),
+  asyncHandler(async (_req, res) => {
+    const snapshot = await exportJsonDatabaseSnapshot();
+    const fileDate = todayUtcDate();
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="bis_db-backup-${fileDate}.json"`);
+    res.send(JSON.stringify(snapshot, null, 2));
   })
 );
 
@@ -3101,15 +3213,11 @@ app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _ne
 // ========================= VITE / STATIC SERVING =========================
 
 async function startServer() {
+  let dbInit: Awaited<ReturnType<typeof initDatabase>>;
   try {
-    await initDatabase();
+    dbInit = await initDatabase();
   } catch (err) {
     console.error('[BMIS DB Startup Error]', err instanceof Error ? err.message : err);
-    if (DB_CLIENT === 'mysql') {
-      console.error(
-        'Ensure your MySQL server is running and MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD, and MYSQL_DATABASE are configured in .env.'
-      );
-    }
     process.exit(1);
   }
 
@@ -3130,7 +3238,34 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`BMIS server running on http://0.0.0.0:${PORT} (DB: ${DB_CLIENT})`);
+    const modeLabel =
+      dbInit.activeMode === 'dual'
+        ? 'DUAL (MySQL Primary + JSON Mirror)'
+        : dbInit.activeMode === 'mysql'
+          ? 'MYSQL ONLY'
+          : 'JSON DATA FILE (data/bis_db.json)';
+
+    console.log('');
+    console.log('==============================================================');
+    console.log('  BARANGAY MANAGEMENT INFORMATION SYSTEM (BMIS)');
+    console.log(`  Server URL        : http://localhost:${PORT}`);
+    console.log(`  Active DB Engine  : ${modeLabel}`);
+    if (dbInit.mysqlConnected) {
+      console.log(
+        `  MySQL Initiation  : COMPLETED (${dbInit.mysqlVersion || 'MySQL'} - Ready)`
+      );
+    } else if (dbInit.requestedMode === 'mysql' || dbInit.requestedMode === 'dual') {
+      console.log('  MySQL Initiation  : NOT CONNECTED (Fallback active: data/bis_db.json)');
+      console.log('  Initiation Prompt : Run "npm run db:init" or configure MySQL in');
+      console.log('                      Admin Console -> Database Configuration.');
+    } else {
+      console.log('  MySQL Initiation  : Standby (JSON-only mode selected)');
+      console.log('  Initiation Prompt : Run "npm run db:init" to initialize bis_db in MySQL.');
+    }
+    console.log(`  JSON Data File    : data/bis_db.json`);
+    console.log(`  Detail            : ${dbInit.initiationMessage}`);
+    console.log('==============================================================');
+    console.log('');
   });
 }
 

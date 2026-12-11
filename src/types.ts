@@ -20,6 +20,7 @@ export type ModuleKey =
   | SystemKey
   | 'officials'
   | 'users'
+  | 'database'
   | 'settings';
 
 export interface SystemSettings {
@@ -399,8 +400,41 @@ export interface PublicSummary {
   }>;
 }
 
+export type DatabaseMode = 'dual' | 'mysql' | 'json';
+
+export interface DatabaseDiagnostics {
+  requestedMode: DatabaseMode;
+  activeEngine: DatabaseMode;
+  initiationMessage: string;
+  config: {
+    mysqlHost: string;
+    mysqlPort: number;
+    mysqlUser: string;
+    mysqlDatabase: string;
+    autoSyncJson: boolean;
+    hasEnvPassword: boolean;
+    hasRuntimePassword: boolean;
+  };
+  mysqlStatus: {
+    connected: boolean;
+    version: string | null;
+    error: string | null;
+    tablesReady: number;
+    totalTables: number;
+    lastCheckedAt: string;
+  };
+  jsonStatus: {
+    exists: boolean;
+    filePath: string;
+    sizeBytes: number;
+    updatedAt: string;
+    tableCounts: Record<string, number>;
+  };
+  activeTableCounts: Record<string, number>;
+}
+
 export const ROLE_MODULES: Record<UserRole, ModuleKey[]> = {
-  Admin: ['overview', 'residents', 'documents', 'blotter', 'businesses', 'gis', 'identification', 'health', 'officials', 'users', 'settings'],
+  Admin: ['overview', 'residents', 'documents', 'blotter', 'businesses', 'gis', 'identification', 'health', 'officials', 'users', 'database', 'settings'],
   Clerk: ['overview', 'residents', 'documents', 'blotter', 'businesses', 'gis', 'identification', 'officials'],
   'Survey Personnel': ['overview', 'residents', 'officials'],
   Treasurer: ['overview', 'residents', 'documents', 'officials'],

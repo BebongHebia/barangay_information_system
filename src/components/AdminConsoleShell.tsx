@@ -2,6 +2,7 @@ import { useState, type ReactNode } from 'react';
 import {
   Building2,
   CreditCard,
+  Database,
   FileText,
   GitFork,
   HeartPulse,
@@ -57,6 +58,7 @@ const CORE_SYSTEMS: Array<{
   { key: 'identification', label: 'Identification System', short: '06. ID Cards', icon: CreditCard },
   { key: 'health', label: 'Health Information', short: '07. Health', icon: HeartPulse },
   { key: 'users', label: 'Staff User Accounts', short: 'Staff Accounts', icon: UserCog },
+  { key: 'database', label: 'Database Configuration', short: 'Database Config', icon: Database },
   { key: 'settings', label: 'System Configuration', short: 'System Settings', icon: Settings },
 ];
 
@@ -87,7 +89,7 @@ export function AdminConsoleShell({
   }
 
   const sidebarNavList = (
-    <nav className="flex-1 min-h-0 px-3 py-3 space-y-0.5 overflow-hidden flex flex-col">
+    <nav className="flex-1 min-h-0 px-3 py-3 space-y-0.5 overflow-y-auto flex flex-col">
       {CORE_SYSTEMS.filter((item) => allowedModules.includes(item.key)).map((item) => {
         const Icon = item.icon;
         const active = activeModule === item.key;

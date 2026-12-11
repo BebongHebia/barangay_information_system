@@ -3,6 +3,7 @@ import { AdminConsoleShell } from './components/AdminConsoleShell';
 import { BarangaySeal } from './components/BarangaySeal';
 import { BlotterModule } from './components/BlotterModule';
 import { BusinessModule } from './components/BusinessModule';
+import { DatabaseConfigModule } from './components/DatabaseConfigModule';
 import { DocumentsModule } from './components/DocumentsModule';
 import { GisModule } from './components/GisModule';
 import { HealthModule } from './components/HealthModule';
@@ -55,7 +56,9 @@ function parseRouteHash(): { mod?: ModuleKey; section?: string; view?: 'select-s
   if (!raw) return {};
   const [first, second] = raw.split('/');
   if (first === 'select-system') return { view: 'select-system' };
-  if (first === 'overview' || first === 'users' || first === 'settings') return { mod: first };
+  if (first === 'overview' || first === 'users' || first === 'database' || first === 'settings') {
+    return { mod: first };
+  }
   if (first === 'officials') return { mod: 'residents', section: 'officials' };
   if (isSystemKey(first)) {
     const validSections = SYSTEM_NAV_ITEMS[first].map((i) => i.key);
@@ -423,6 +426,7 @@ function AppContent() {
           onOpenOrgChart={() => handleNavigate('residents', 'org-chart')}
         />
       )}
+      {activeModule === 'database' && isAdminSession && <DatabaseConfigModule />}
       {activeModule === 'settings' && isAdminSession && <SystemSettingsModule />}
     </AdminConsoleShell>
   );

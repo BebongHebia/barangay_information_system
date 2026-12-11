@@ -1,0 +1,6 @@
+{
+  "name": "Barangay Management Information System",
+  "description": "Integrated civic operations platform uniting Resident Records, Document & Cedula Processing, Incident & Blotter Tracking, Business Permits, GIS Household Mapping, QR Resident IDs, and Community Health Records.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
+  AlertTriangle,
   ArrowLeftRight,
   CheckCircle2,
   Database,
@@ -10,10 +11,18 @@ import {
   Save,
   Server,
   ShieldCheck,
+  Trash2,
   XCircle,
 } from 'lucide-react';
 import { apiFetch, getAuthToken } from '../lib/api';
+import { useSystemSettings } from '../lib/settings';
 import type { DatabaseDiagnostics, DatabaseMode } from '../types';
+
+type WipeTarget = 'both' | 'json' | 'mysql';
+
+interface DatabaseConfigModuleProps {
+  onSessionWiped?: () => void;
+}
 
 const TABLE_LABELS: Record<string, string> = {
   users: 'Staff Accounts',
@@ -43,7 +52,8 @@ function formatModeLabel(mode: DatabaseMode): string {
   return 'JSON Data File';
 }
 
-export function DatabaseConfigModule() {
+export function DatabaseConfigModule({ onSessionWiped }: DatabaseConfigModuleProps) {
+  const { refreshSettings } = useSystemSettings();
   const [diag, setDiag] = useState<DatabaseDiagnostics | null>(null);
   const [loading, setLoading] = useState(true);
   const [mode, setMode] = useState<DatabaseMode>('dual');
@@ -53,6 +63,12 @@ export function DatabaseConfigModule() {
   const [mysqlDatabase, setMysqlDatabase] = useState('bis_db');
   const [mysqlPassword, setMysqlPassword] = useState('');
   const [autoSyncJson, setAutoSyncJson] = useState(true);
+
+  const [wipeTarget, setWipeTarget] = useState<WipeTarget>('both');
+  const [preserveAdminAccount, setPreserveAdminAccount] = useState(true);
+  const [preserveSystemSettings, setPreserveSystemSettings] = useState(true);
+  const [wipeModalOpen, setWipeModalOpen] = useState(false);
+  const [wipeConfirmPhrase, setWipeConfirmPhrase] = useState('');
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState('');
@@ -237,6 +253,55 @@ export function DatabaseConfigModule() {
       setNotice('JSON database backup downloaded (passwords and active tokens excluded).');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to download JSON backup.');
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleConfirmWipe(e: FormEvent) {
+    e.preventDefault();
+    if (wipeConfirmPhrase.trim() !== 'WIPE ALL DATA') {
+      setError('Type WIPE ALL DATA exactly to confirm.');
+      return;
+    }
+    setError('');
+    setNotice('');
+    setBusyAction('wipe');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        wipedTargets: Array<'json' | 'mysql'>;
+        skippedMysqlReason?: string;
+        loggedOut: boolean;
+        message: string;
+        diagnostics: DatabaseDiagnostics;
+      }>('/api/admin/database/wipe', {
+        method: 'POST',
+        body: JSON.stringify({
+          target: wipeTarget,
+          preserveAdminAccount,
+          preserveSystemSettings,
+          confirmPhrase: wipeConfirmPhrase.trim(),
+        }),
+      });
+      setWipeModalOpen(false);
+      setWipeConfirmPhrase('');
+      if (res.diagnostics) setDiag(res.diagnostics);
+      if (!preserveSystemSettings) {
+        await refreshSettings();
+      }
+      if (res.loggedOut && onSessionWiped) {
+        onSessionWiped();
+        return;
+      }
+      if (res.skippedMysqlReason) {
+        setError(res.message);
+      } else {
+        setNotice(res.message);
+      }
+    } catch (err) {
+      setWipeModalOpen(false);
+      setError(err instanceof Error ? err.message : 'Unable to wipe database records.');
     } finally {
       setBusyAction(null);
     }
@@ -649,6 +714,220 @@ export function DatabaseConfigModule() {
           </div>
         </div>
       </div>
+
+      {/* Wipe Data / Reset Configuration */}
+      <section className="bg-white border border-red-200 rounded-xl p-6 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 border-b border-red-100 pb-4">
+          <div className="space-y-1">
+            <h2 className="font-display text-base font-bold text-red-900">
+              Wipe All Database Records
+            </h2>
+            <p className="text-xs text-slate-600 max-w-2xl">
+              Permanently delete stored records from the JSON data file and/or the configured MySQL
+              database ({diag?.config.mysqlDatabase || 'bis_db'}) and reset ID counters. Download a
+              JSON backup first if you may need to restore records later.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleDownloadJsonBackup}
+            disabled={busyAction !== null}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Backup First
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div className="lg:col-span-2 space-y-4">
+            <div className="space-y-2">
+              <label className="block text-xs font-semibold text-slate-700">
+                Storage Target to Wipe
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                {(
+                  [
+                    {
+                      value: 'both',
+                      title: 'JSON & MySQL',
+                      desc: 'Clears both data/bis_db.json and MySQL tables',
+                    },
+                    {
+                      value: 'json',
+                      title: 'JSON File Only',
+                      desc: 'Clears only data/bis_db.json records',
+                    },
+                    {
+                      value: 'mysql',
+                      title: 'MySQL Only',
+                      desc: `Clears only MySQL (${diag?.config.mysqlDatabase || 'bis_db'})`,
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const selected = wipeTarget === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setWipeTarget(opt.value)}
+                      className={`p-3.5 rounded-lg border text-left transition-colors cursor-pointer ${
+                        selected
+                          ? 'border-red-600 bg-red-50/70'
+                          : 'border-slate-200 bg-white hover:bg-slate-50'
+                      }`}
+                    >
+                      <p
+                        className={`text-xs font-bold ${
+                          selected ? 'text-red-800' : 'text-[#0F2137]'
+                        }`}
+                      >
+                        {opt.title}
+                      </p>
+                      <p className="text-[11px] text-slate-500 mt-1 leading-snug">{opt.desc}</p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-2.5 pt-1">
+              <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={preserveAdminAccount}
+                  onChange={(e) => setPreserveAdminAccount(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-red-600"
+                />
+                <span>
+                  <span className="font-medium text-slate-900">
+                    Keep my current Administrator account and active session
+                  </span>
+                  <span className="block text-[11px] text-slate-500">
+                    Uncheck to perform a full wipe of all user accounts and sign out immediately.
+                  </span>
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={preserveSystemSettings}
+                  onChange={(e) => setPreserveSystemSettings(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-red-600"
+                />
+                <span>
+                  <span className="font-medium text-slate-900">
+                    Keep barangay identity and logo settings
+                  </span>
+                  <span className="block text-[11px] text-slate-500">
+                    Uncheck to reset barangay name, address, title, and seal back to defaults.
+                  </span>
+                </span>
+              </label>
+            </div>
+          </div>
+
+          <div className="flex flex-col justify-between gap-4 border-t lg:border-t-0 lg:border-l border-red-100 pt-4 lg:pt-0 lg:pl-6">
+            <div className="space-y-1.5 text-xs text-slate-600">
+              <p className="font-semibold text-red-900">Action cannot be undone</p>
+              <p className="leading-relaxed">
+                This removes residents, households, officials, documents, requests, payments,
+                cedulas, blotter cases, summons, businesses, ID cards, and medical records. Table
+                structures remain intact so you can add fresh records immediately.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setWipeConfirmPhrase('');
+                setWipeModalOpen(true);
+              }}
+              disabled={busyAction !== null}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg cursor-pointer whitespace-nowrap disabled:opacity-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              {busyAction === 'wipe' ? 'Wiping Data...' : 'Wipe Data...'}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Typed Confirmation Modal */}
+      {wipeModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="wipe-modal-title"
+        >
+          <form
+            onSubmit={handleConfirmWipe}
+            className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-5 shadow-lg"
+          >
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <h3 id="wipe-modal-title" className="font-display text-base font-bold text-[#0F2137]">
+                  Confirm Permanent Data Wipe
+                </h3>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  You are about to erase all records from{' '}
+                  <span className="font-semibold text-slate-900">
+                    {wipeTarget === 'both'
+                      ? `both data/bis_db.json and MySQL (${diag?.config.mysqlDatabase || 'bis_db'})`
+                      : wipeTarget === 'json'
+                        ? 'data/bis_db.json'
+                        : `MySQL (${diag?.config.mysqlDatabase || 'bis_db'})`}
+                  </span>
+                  .
+                  {preserveAdminAccount
+                    ? ' Your Administrator account will stay signed in.'
+                    : ' All accounts (including yours) will be deleted and you will be signed out.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="wipe-confirm-input" className="block text-xs font-medium text-slate-700">
+                Type <span className="font-mono font-bold text-red-700">WIPE ALL DATA</span> to confirm
+              </label>
+              <input
+                id="wipe-confirm-input"
+                type="text"
+                value={wipeConfirmPhrase}
+                onChange={(e) => setWipeConfirmPhrase(e.target.value)}
+                placeholder="WIPE ALL DATA"
+                autoComplete="off"
+                autoFocus
+                className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg focus:outline-none focus:border-red-600"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => {
+                  setWipeModalOpen(false);
+                  setWipeConfirmPhrase('');
+                }}
+                disabled={busyAction === 'wipe'}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={wipeConfirmPhrase.trim() !== 'WIPE ALL DATA' || busyAction === 'wipe'}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {busyAction === 'wipe' ? 'Wiping...' : 'Permanently Wipe Data'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

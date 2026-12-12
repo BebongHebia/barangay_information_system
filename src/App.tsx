@@ -426,7 +426,18 @@ function AppContent() {
           onOpenOrgChart={() => handleNavigate('residents', 'org-chart')}
         />
       )}
-      {activeModule === 'database' && isAdminSession && <DatabaseConfigModule />}
+      {activeModule === 'database' && isAdminSession && (
+        <DatabaseConfigModule
+          onSessionWiped={() => {
+            setAuthToken(null);
+            setUser(null);
+            setPreviewRole(null);
+            setActiveModule('overview');
+            setView('select-system');
+            writeRouteHash('select-system');
+          }}
+        />
+      )}
       {activeModule === 'settings' && isAdminSession && <SystemSettingsModule />}
     </AdminConsoleShell>
   );

@@ -1893,6 +1893,220 @@ export async function syncDualDatabases(direction: 'mysql-to-json' | 'json-to-my
   return { message: lastInitiationMessage, diagnostics: await getDatabaseDiagnostics() };
 }
 
+export type WipeTarget = 'both' | 'json' | 'mysql';
+
+const NON_AUTO_INC_TABLES = new Set<string>(['sessions', 'systemSettings']);
+
+async function wipeMysqlConnectionTables(
+  conn: mysql.Connection | mysql.PoolConnection,
+  dbName: string,
+  snapshot: Record<string, any[]>,
+  preserveSystemSettings: boolean
+): Promise<void> {
+  const [existingRows] = await conn.query<mysql.RowDataPacket[]>(
+    'SELECT TABLE_NAME AS tableName FROM information_schema.tables WHERE table_schema = ?',
+    [dbName]
+  );
+  const existingSet = new Set(existingRows.map((r) => String(r.tableName)));
+
+  await conn.query('SET FOREIGN_KEY_CHECKS = 0');
+  try {
+    await conn.beginTransaction();
+    for (const tbl of [...TABLE_ORDER].reverse()) {
+      if (!existingSet.has(tbl)) continue;
+      await conn.query(`DELETE FROM \`${tbl}\``);
+    }
+    for (const tbl of TABLE_ORDER) {
+      if (!existingSet.has(tbl)) continue;
+      const rows = Array.isArray(snapshot[tbl]) ? snapshot[tbl] : [];
+      if (rows.length === 0) continue;
+      const [colRows] = await conn.query<mysql.RowDataPacket[]>(`SHOW COLUMNS FROM \`${tbl}\``);
+      const validCols = colRows.map((c) => String(c.Field));
+      const colList = validCols.filter((c) => c in rows[0]);
+      if (colList.length === 0) continue;
+      const quotedCols = colList.map((c) => `\`${c}\``).join(', ');
+      const placeholders = colList.map(() => '?').join(', ');
+      const sql = `INSERT INTO \`${tbl}\` (${quotedCols}) VALUES (${placeholders})`;
+      for (const row of rows) {
+        await conn.execute(
+          sql,
+          colList.map((c) => (row[c] === undefined ? null : row[c]))
+        );
+      }
+    }
+    if (!preserveSystemSettings && existingSet.has('systemSettings')) {
+      await conn.execute('INSERT IGNORE INTO systemSettings (id, updatedAt) VALUES (1, ?)', [nowUtcDatetime()]);
+    }
+    await conn.commit();
+  } catch (err) {
+    try {
+      await conn.rollback();
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  } finally {
+    try {
+      await conn.query('SET FOREIGN_KEY_CHECKS = 1');
+    } catch {
+      // ignore
+    }
+  }
+
+  for (const tbl of TABLE_ORDER) {
+    if (!existingSet.has(tbl) || NON_AUTO_INC_TABLES.has(tbl)) continue;
+    try {
+      await conn.query(`ALTER TABLE \`${tbl}\` AUTO_INCREMENT = 1`);
+    } catch {
+      // ignore tables where auto-increment reset is unsupported
+    }
+  }
+}
+
+export async function wipeDatabaseData(options: {
+  target: WipeTarget;
+  preserveAdminAccount: boolean;
+  preserveSystemSettings: boolean;
+  currentUserId?: number;
+  currentSessionTokenHash?: string;
+}): Promise<{
+  ok: boolean;
+  wipedTargets: Array<'json' | 'mysql'>;
+  skippedMysqlReason?: string;
+  loggedOut: boolean;
+  message: string;
+  diagnostics: Awaited<ReturnType<typeof getDatabaseDiagnostics>>;
+}> {
+  // Drain any in-flight dual mirror write so stale records cannot overwrite wiped data
+  await mirrorChain.catch(() => undefined);
+
+  const preservedAdmin =
+    options.preserveAdminAccount && typeof options.currentUserId === 'number'
+      ? await db.get<Record<string, any>>('SELECT * FROM users WHERE id = ?', options.currentUserId)
+      : undefined;
+  const preservedSession =
+    options.preserveAdminAccount && preservedAdmin && options.currentSessionTokenHash
+      ? await db.get<Record<string, any>>(
+          'SELECT * FROM sessions WHERE tokenHash = ?',
+          options.currentSessionTokenHash
+        )
+      : undefined;
+  const preservedSettings = options.preserveSystemSettings
+    ? await db.get<Record<string, any>>('SELECT * FROM systemSettings WHERE id = 1')
+    : undefined;
+
+  const emptySnapshot: Record<string, any[]> = {};
+  for (const tbl of TABLE_ORDER) {
+    emptySnapshot[tbl] = [];
+  }
+  if (preservedAdmin) emptySnapshot.users = [preservedAdmin];
+  if (preservedSession) emptySnapshot.sessions = [preservedSession];
+  if (preservedSettings) emptySnapshot.systemSettings = [preservedSettings];
+
+  const wantsJson = options.target === 'json' || options.target === 'both';
+  const wantsMysql = options.target === 'mysql' || options.target === 'both';
+  const wipedTargets: Array<'json' | 'mysql'> = [];
+  let skippedMysqlReason: string | undefined;
+
+  if (wantsMysql) {
+    const dbName = validateDatabaseName(activeConfig.mysqlDatabase || 'bis_db');
+    if (mysqlPool) {
+      const conn = await mysqlPool.getConnection();
+      try {
+        await wipeMysqlConnectionTables(conn, dbName, emptySnapshot, options.preserveSystemSettings);
+        wipedTargets.push('mysql');
+      } finally {
+        conn.release();
+      }
+    } else {
+      let tempConn: mysql.Connection | null = null;
+      try {
+        tempConn = await mysql.createConnection({
+          host: activeConfig.mysqlHost.trim() || 'localhost',
+          port: Number(activeConfig.mysqlPort) || 3306,
+          user: activeConfig.mysqlUser.trim() || 'root',
+          password: getEffectiveMysqlPassword(),
+          charset: 'utf8mb4',
+          connectTimeout: 3000,
+        });
+        const [dbRows] = await tempConn.query<mysql.RowDataPacket[]>(
+          'SELECT SCHEMA_NAME FROM information_schema.schemata WHERE SCHEMA_NAME = ?',
+          [dbName]
+        );
+        if (dbRows.length === 0) {
+          throw new Error(`MySQL database "${dbName}" does not exist yet.`);
+        }
+        await tempConn.changeUser({ database: dbName });
+        await wipeMysqlConnectionTables(tempConn, dbName, emptySnapshot, options.preserveSystemSettings);
+        wipedTargets.push('mysql');
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : 'Unable to connect to MySQL server.';
+        if (options.target === 'mysql') {
+          throw new Error(`Could not wipe MySQL (${dbName}): ${reason}`);
+        }
+        skippedMysqlReason = reason;
+      } finally {
+        if (tempConn) {
+          try {
+            await tempConn.end();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  }
+
+  if (wantsJson) {
+    const s = getMemSqlite();
+    loadSnapshotIntoMemSqlite(emptySnapshot);
+    try {
+      s.prepare('DELETE FROM sqlite_sequence').run();
+    } catch {
+      // sqlite_sequence only exists once an AUTOINCREMENT table has received a row
+    }
+    if (!options.preserveSystemSettings) {
+      s.prepare('INSERT INTO systemSettings (id, updatedAt) VALUES (1, ?)').run(nowUtcDatetime());
+    }
+    dumpMemSqliteToJson();
+    wipedTargets.push('json');
+  }
+
+  const targetSummary =
+    wipedTargets.length === 2
+      ? `both MySQL (${activeConfig.mysqlDatabase}) and JSON data file (data/bis_db.json)`
+      : wipedTargets[0] === 'mysql'
+        ? `MySQL (${activeConfig.mysqlDatabase})`
+        : 'JSON data file (data/bis_db.json)';
+
+  const keptNotes: string[] = [];
+  if (preservedAdmin) keptNotes.push('current admin account');
+  if (preservedSettings) keptNotes.push('barangay branding settings');
+  const keptSuffix =
+    keptNotes.length > 0
+      ? ` Preserved ${keptNotes.join(' and ')}.`
+      : ' Complete factory reset applied (all accounts and branding cleared).';
+  const skippedSuffix = skippedMysqlReason
+    ? ` MySQL (${activeConfig.mysqlDatabase}) was skipped because it could not be reached (${skippedMysqlReason}).`
+    : '';
+
+  lastInitiationMessage = `Wiped all records from ${targetSummary}.${keptSuffix}${skippedSuffix}`;
+
+  const activeEngineWasWiped = useMysqlRuntime()
+    ? wipedTargets.includes('mysql')
+    : wipedTargets.includes('json');
+  const loggedOut = !options.preserveAdminAccount && activeEngineWasWiped;
+
+  return {
+    ok: true,
+    wipedTargets,
+    ...(skippedMysqlReason ? { skippedMysqlReason } : {}),
+    loggedOut,
+    message: lastInitiationMessage,
+    diagnostics: await getDatabaseDiagnostics(),
+  };
+}
+
 function getJsonTableCounts(): Record<string, number> {
   const counts: Record<string, number> = {};
   if (!fs.existsSync(JSON_DB_PATH)) return counts;

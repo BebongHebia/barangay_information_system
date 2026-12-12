@@ -33,6 +33,7 @@ import {
   testMysqlConnection,
   todayUtcDate,
   updateDatabaseConfiguration,
+  wipeDatabaseData,
 } from './server/db.ts';
 import {
   deleteBrandingLogoFile,
@@ -441,6 +442,40 @@ app.get(
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="bis_db-backup-${fileDate}.json"`);
     res.send(JSON.stringify(snapshot, null, 2));
+  })
+);
+
+app.post(
+  '/api/admin/database/wipe',
+  requireAuth,
+  requireRoles('Admin'),
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      target: z.enum(['both', 'json', 'mysql']).default('both'),
+      preserveAdminAccount: z.boolean().default(true),
+      preserveSystemSettings: z.boolean().default(true),
+      confirmPhrase: z.string().trim(),
+    });
+    try {
+      const d = schema.parse(req.body);
+      if (d.confirmPhrase !== 'WIPE ALL DATA') {
+        res.status(400).json({ error: 'Confirmation phrase mismatch. Type "WIPE ALL DATA" exactly to proceed.' });
+        return;
+      }
+      const result = await wipeDatabaseData({
+        target: d.target,
+        preserveAdminAccount: d.preserveAdminAccount,
+        preserveSystemSettings: d.preserveSystemSettings,
+        currentUserId: req.user?.id,
+        currentSessionTokenHash: req.sessionTokenHash,
+      });
+      if (result.loggedOut) {
+        clearSessionCookie(req, res);
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: parseValidationError(err) });
+    }
   })
 );
 

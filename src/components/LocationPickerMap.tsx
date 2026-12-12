@@ -6,8 +6,8 @@ import {
   Pin,
   useMap,
 } from '@vis.gl/react-google-maps';
-import { MapPin } from 'lucide-react';
-import { LeafletMapView } from './LeafletMapView';
+import { Layers, MapPin } from 'lucide-react';
+import { LeafletMapView, type MapViewMode } from './LeafletMapView';
 
 export const DEFAULT_MAP_CENTER = { lat: 14.1494, lng: 121.3145 };
 export const GOOGLE_MAPS_API_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
@@ -73,11 +73,21 @@ function PickerCameraSync({ lat, lng }: { lat: number; lng: number }) {
   return null;
 }
 
+export function MapTypeSync({ mode }: { mode: MapViewMode }) {
+  const map = useMap();
+  useEffect(() => {
+    if (!map) return;
+    map.setMapTypeId(mode === 'satellite' ? 'hybrid' : 'roadmap');
+  }, [map, mode]);
+  return null;
+}
+
 interface LocationPickerMapProps {
   lat: string;
   lng: string;
   onChange: (nextLat: string, nextLng: string) => void;
   pinLabel?: string;
+  pinColor?: string;
   heightClass?: string;
 }
 
@@ -85,11 +95,13 @@ export function LocationPickerMap({
   lat,
   lng,
   onChange,
-  pinLabel = 'Household Location',
+  pinLabel = 'Location Pin',
+  pinColor = '#1D4ED8',
   heightClass = 'h-60',
 }: LocationPickerMapProps) {
   const googleAvailable = useGoogleMapsAvailable();
   const [preferOsm, setPreferOsm] = useState(false);
+  const [mapViewMode, setMapViewMode] = useState<MapViewMode>('roadmap');
 
   const parsedLat = lat.trim() === '' ? NaN : Number(lat);
   const parsedLng = lng.trim() === '' ? NaN : Number(lng);
@@ -111,18 +123,18 @@ export function LocationPickerMap({
       hasValidCoords
         ? [
             {
-              id: 'selected-household',
+              id: 'selected-location',
               lat: parsedLat,
               lng: parsedLng,
               title: pinLabel,
-              color: '#1D4ED8',
+              color: pinColor,
               borderColor: '#0F2137',
               selected: true,
               draggable: true,
             },
           ]
         : [],
-    [hasValidCoords, parsedLat, parsedLng, pinLabel]
+    [hasValidCoords, parsedLat, parsedLng, pinLabel, pinColor]
   );
 
   const focusTarget = useMemo(
@@ -143,8 +155,28 @@ export function LocationPickerMap({
           <MapPin className="w-3.5 h-3.5 text-[#1D4ED8]" />
           Location Preview
         </span>
-        <div className="flex items-center gap-2">
-          <span className="text-slate-500">Click map or drag pin to position</span>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex items-center p-0.5 bg-slate-200/80 rounded-md">
+            <button
+              type="button"
+              onClick={() => setMapViewMode('roadmap')}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded cursor-pointer whitespace-nowrap ${
+                mapViewMode === 'roadmap' ? 'bg-white text-[#0F2137] shadow-sm' : 'text-slate-600'
+              }`}
+            >
+              Map
+            </button>
+            <button
+              type="button"
+              onClick={() => setMapViewMode('satellite')}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded cursor-pointer whitespace-nowrap ${
+                mapViewMode === 'satellite' ? 'bg-white text-[#0F2137] shadow-sm' : 'text-slate-600'
+              }`}
+            >
+              <Layers className="w-3 h-3" />
+              Satellite
+            </button>
+          </div>
           {googleAvailable && (
             <button
               type="button"
@@ -172,6 +204,7 @@ export function LocationPickerMap({
               mapId="DEMO_MAP_ID"
               defaultCenter={activeCoords}
               defaultZoom={16}
+              mapTypeId={mapViewMode === 'satellite' ? 'hybrid' : 'roadmap'}
               gestureHandling="greedy"
               streetViewControl={false}
               mapTypeControl={false}
@@ -183,6 +216,7 @@ export function LocationPickerMap({
               }}
             >
               {hasValidCoords && <PickerCameraSync lat={parsedLat} lng={parsedLng} />}
+              <MapTypeSync mode={mapViewMode} />
               {hasValidCoords && (
                 <AdvancedMarker
                   position={activeCoords}
@@ -193,7 +227,7 @@ export function LocationPickerMap({
                     if (pos) updatePoint(pos.lat(), pos.lng());
                   }}
                 >
-                  <Pin background="#1D4ED8" borderColor="#0F2137" glyphColor="#FFFFFF" scale={1.15} />
+                  <Pin background={pinColor} borderColor="#0F2137" glyphColor="#FFFFFF" scale={1.15} />
                 </AdvancedMarker>
               )}
             </GoogleMap>
@@ -204,6 +238,7 @@ export function LocationPickerMap({
             zoom={16}
             pins={pins}
             focusTarget={focusTarget}
+            mapMode={mapViewMode}
             onMapClick={updatePoint}
             onPinDragEnd={(_id, nextLat, nextLng) => updatePoint(nextLat, nextLng)}
           />

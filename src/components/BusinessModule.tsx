@@ -14,6 +14,87 @@ import { triggerModalPrint } from '../lib/print';
 import { useSystemSettings } from '../lib/settings';
 import type { BusinessCategory, BusinessRecord, Resident } from '../types';
 import { BarangaySeal } from './BarangaySeal';
+import { LocationPickerMap } from './LocationPickerMap';
+
+const PRODUCT_SERVICE_CATALOG: Record<string, string[]> = {
+  '1. Food & Beverage (F&B)': [
+    'Sari-sari stores and micro-convenience shops',
+    'Carinderias, eateries, and turo-turo stalls',
+    'Bakeries and panaderias',
+    'Food carts, kiosks, and food trucks (street food, milk tea, juice bars)',
+    'Cafes and specialty coffee shops',
+    'Casual & fine dining restaurants',
+    'Catering services',
+    'Home-based food production (native delicacies, baked goods, preserved meats)',
+    'Meat, fish, and produce markets (palengke stalls)',
+  ],
+  '2. Real Estate & Property': [
+    'Residential leasing (apartments, boarding houses, dormitories, condo rentals)',
+    'Commercial leasing (office spaces, retail stalls, warehouses)',
+    'Real estate brokerage and sales agencies',
+    'Property management services',
+    'Land development and subdivision construction',
+    'Co-working spaces and event venue rentals',
+  ],
+  '3. Retail & Wholesale Trade': [
+    'Hardware and construction supply stores',
+    'Agri-vet supplies (feeds, fertilizers, farm equipment)',
+    'Pharmacy and medical supply stores',
+    'Apparel, footwear, and accessory boutiques',
+    'Auto and motorcycle parts shops',
+    'Electronic and appliance retail',
+    'E-commerce and online buy-and-sell shops',
+    'Wholesale distribution hubs (beverages, dry goods, consumer goods)',
+    'LPG and fuel distribution stations',
+  ],
+  '4. Personal & Wellness Services': [
+    'Barbershops and beauty salons',
+    'Spas, massage centers, and nail care salons',
+    'Fitness gyms and sports facilities',
+    'Tailoring and dressmaking shops',
+    'Tattoo and body art studios',
+  ],
+  '5. Essential Household & Repair Services': [
+    'Laundromats (self-service and full-service)',
+    'Water refilling stations',
+    'Automotive repair, vulcanizing, and car washes',
+    'Electronics and appliance repair shops',
+    'Junk shops and recycling centers',
+    'Pest control and disinfection services',
+  ],
+  '6. Professional & Technical Services': [
+    'Printing, signage, and advertising hubs',
+    'Accounting, auditing, and bookkeeping services',
+    'Legal practices and notary offices',
+    'Architecture, engineering, and construction firms',
+    'IT, web development, and digital marketing agencies',
+    'Photography and videography studios',
+  ],
+  '7. Financial, Administrative & Logistics': [
+    'Payment hubs and remittance centers',
+    'Pawnshops and micro-lending offices',
+    'Courier, delivery, and logistics agents',
+    'Travel, tour, and ticketing agencies',
+    'Security agencies and manpower staffing',
+  ],
+  '8. Agriculture, Livestock & Natural Resources': [
+    'Crop farming (rice, corn, high-value vegetables, fruits)',
+    'Livestock and poultry raising (hog raising, egg farms, broiler production)',
+    'Aquaculture (fishponds, fish cages, hatcheries)',
+    'Nursery and ornamental plant trade',
+  ],
+};
+
+const PRODUCT_SERVICE_CATEGORIES = Object.keys(PRODUCT_SERVICE_CATALOG);
+const DEFAULT_PS_CATEGORY = PRODUCT_SERVICE_CATEGORIES[0];
+const DEFAULT_PS_ITEM = PRODUCT_SERVICE_CATALOG[DEFAULT_PS_CATEGORY][0];
+
+function findProductServiceCategory(productService: string): string {
+  for (const [cat, items] of Object.entries(PRODUCT_SERVICE_CATALOG)) {
+    if (items.includes(productService)) return cat;
+  }
+  return DEFAULT_PS_CATEGORY;
+}
 
 export function BusinessModule({ navSection }: { navSection?: 'list' | 'alerts' | 'categories' }) {
   const { settings } = useSystemSettings();
@@ -32,13 +113,14 @@ export function BusinessModule({ navSection }: { navSection?: 'list' | 'alerts' 
   // Business modal
   const [modalOpen, setModalOpen] = useState(false);
   const [editingCode, setEditingCode] = useState<string | null>(null);
+  const [productServiceGroup, setProductServiceGroup] = useState(DEFAULT_PS_CATEGORY);
   const [form, setForm] = useState({
     resCode: '',
     businessName: '',
     description: '',
     address: '',
     category: '',
-    productService: '',
+    productService: DEFAULT_PS_ITEM,
     latt: '14.1494',
     long: '121.3145',
     checkedRequirements: [] as string[],
@@ -83,13 +165,14 @@ export function BusinessModule({ navSection }: { navSection?: 'list' | 'alerts' 
 
   function openCreate() {
     setEditingCode(null);
+    setProductServiceGroup(DEFAULT_PS_CATEGORY);
     setForm({
       resCode: residents[0]?.code || '',
       businessName: '',
       description: '',
       address: '',
       category: categories[0]?.categoryCode || '',
-      productService: '',
+      productService: DEFAULT_PS_ITEM,
       latt: '14.1494',
       long: '121.3145',
       checkedRequirements: [],
@@ -100,13 +183,15 @@ export function BusinessModule({ navSection }: { navSection?: 'list' | 'alerts' 
 
   function openEdit(b: BusinessRecord) {
     setEditingCode(b.businessCode);
+    const matchedGroup = b.productService ? findProductServiceCategory(b.productService) : DEFAULT_PS_CATEGORY;
+    setProductServiceGroup(matchedGroup);
     setForm({
       resCode: b.resCode,
       businessName: b.businessName,
       description: b.description || '',
       address: b.address,
       category: b.category,
-      productService: b.productService || '',
+      productService: b.productService || DEFAULT_PS_ITEM,
       latt: b.latt !== null ? String(b.latt) : '',
       long: b.long !== null ? String(b.long) : '',
       checkedRequirements: b.checkedRequirements || [],
@@ -350,7 +435,14 @@ export function BusinessModule({ navSection }: { navSection?: 'list' | 'alerts' 
                           <div className="font-medium text-[#0F2137]">{b.ownerName}</div>
                           <div className="text-slate-500">{b.ownerResType}</div>
                         </td>
-                        <td className="py-3 px-4 text-xs text-slate-700">{b.categoryName}</td>
+                        <td className="py-3 px-4 text-xs">
+                          <div className="font-medium text-slate-700">{b.categoryName}</div>
+                          {b.productService && (
+                            <div className="text-slate-500 mt-0.5 max-w-xs truncate" title={b.productService}>
+                              {b.productService}
+                            </div>
+                          )}
+                        </td>
                         <td className="py-3 px-4 text-xs font-mono tabular-nums">
                           <span className={reqDone < reqTotal ? 'text-[#B45309]' : 'text-[#15803D]'}>
                             {reqDone}/{reqTotal} cleared
@@ -526,7 +618,9 @@ export function BusinessModule({ navSection }: { navSection?: 'list' | 'alerts' 
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-medium text-slate-700 mb-1">Category *</label>
+                  <label className="block font-medium text-slate-700 mb-1">
+                    Business Category (for Permit Requirements) *
+                  </label>
                   <select required value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value, checkedRequirements: [] })} className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white">
                     {categories.map((c) => (
                       <option key={c.categoryCode} value={c.categoryCode}>{c.categoryName}</option>
@@ -538,24 +632,66 @@ export function BusinessModule({ navSection }: { navSection?: 'list' | 'alerts' 
                   <input type="date" required value={form.validity} onChange={(e) => setForm({ ...form, validity: e.target.value })} className="w-full px-3 py-2 border border-slate-300 rounded-md" />
                 </div>
               </div>
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">Establishment Address *</label>
-                <input required value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} className="w-full px-3 py-2 border border-slate-300 rounded-md" />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Product &amp; Service Industry *</label>
+                  <select
+                    required
+                    value={productServiceGroup}
+                    onChange={(e) => {
+                      const nextGroup = e.target.value;
+                      setProductServiceGroup(nextGroup);
+                      const firstItem = PRODUCT_SERVICE_CATALOG[nextGroup]?.[0] || '';
+                      setForm({ ...form, productService: firstItem });
+                    }}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white"
+                  >
+                    {PRODUCT_SERVICE_CATEGORIES.map((group) => (
+                      <option key={group} value={group}>{group}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Product &amp; Service Type *</label>
+                  <select
+                    required
+                    value={form.productService}
+                    onChange={(e) => setForm({ ...form, productService: e.target.value })}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white"
+                  >
+                    {form.productService &&
+                      !(PRODUCT_SERVICE_CATALOG[productServiceGroup] || []).includes(form.productService) && (
+                        <option value={form.productService}>{form.productService} (Existing)</option>
+                      )}
+                    {(PRODUCT_SERVICE_CATALOG[productServiceGroup] || []).map((item) => (
+                      <option key={item} value={item}>{item}</option>
+                    ))}
+                  </select>
+                </div>
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Products / Services</label>
-                <input value={form.productService} onChange={(e) => setForm({ ...form, productService: e.target.value })} className="w-full px-3 py-2 border border-slate-300 rounded-md" />
+                <label className="block font-medium text-slate-700 mb-1">Establishment Address *</label>
+                <input required value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} className="w-full px-3 py-2 border border-slate-300 rounded-md" placeholder="e.g. Stall 4, Public Market, Brgy. San Isidro" />
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-medium text-slate-700 mb-1">Latitude (optional GIS)</label>
-                  <input type="number" step="any" value={form.latt} onChange={(e) => setForm({ ...form, latt: e.target.value })} className="w-full px-3 py-2 font-mono border border-slate-300 rounded-md" />
+                  <label className="block font-medium text-slate-700 mb-1">Latitude (GIS)</label>
+                  <input type="number" step="any" min="-90" max="90" value={form.latt} onChange={(e) => setForm({ ...form, latt: e.target.value })} className="w-full px-3 py-2 font-mono border border-slate-300 rounded-md tabular-nums" />
                 </div>
                 <div>
-                  <label className="block font-medium text-slate-700 mb-1">Longitude (optional GIS)</label>
-                  <input type="number" step="any" value={form.long} onChange={(e) => setForm({ ...form, long: e.target.value })} className="w-full px-3 py-2 font-mono border border-slate-300 rounded-md" />
+                  <label className="block font-medium text-slate-700 mb-1">Longitude (GIS)</label>
+                  <input type="number" step="any" min="-180" max="180" value={form.long} onChange={(e) => setForm({ ...form, long: e.target.value })} className="w-full px-3 py-2 font-mono border border-slate-300 rounded-md tabular-nums" />
                 </div>
               </div>
+              <LocationPickerMap
+                lat={form.latt}
+                lng={form.long}
+                pinLabel={form.businessName ? form.businessName : 'Business Location'}
+                pinColor="#B45309"
+                onChange={(nextLat, nextLng) =>
+                  setForm((prev) => ({ ...prev, latt: nextLat, long: nextLng }))
+                }
+              />
 
               {selectedCategoryObj && (
                 <div className="pt-3 border-t border-slate-200">

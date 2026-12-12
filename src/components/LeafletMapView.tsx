@@ -14,6 +14,8 @@ export interface LeafletPin {
   draggable?: boolean;
 }
 
+export type MapViewMode = 'roadmap' | 'satellite';
+
 interface LeafletMapViewProps {
   center: { lat: number; lng: number };
   zoom?: number;
@@ -23,6 +25,7 @@ interface LeafletMapViewProps {
   onMapClick?: (lat: number, lng: number) => void;
   onPinDragEnd?: (id: string, lat: number, lng: number) => void;
   crosshair?: boolean;
+  mapMode?: MapViewMode;
   className?: string;
 }
 
@@ -59,11 +62,13 @@ export function LeafletMapView({
   onMapClick,
   onPinDragEnd,
   crosshair = false,
+  mapMode = 'roadmap',
   className = 'w-full h-full',
 }: LeafletMapViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const layerRef = useRef<L.LayerGroup | null>(null);
+  const tileGroupRef = useRef<L.LayerGroup | null>(null);
 
   const onSelectRef = useRef(onSelectPin);
   const onClickRef = useRef(onMapClick);
@@ -85,14 +90,11 @@ export function LeafletMapView({
       scrollWheelZoom: true,
     });
 
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '&copy; OpenStreetMap contributors',
-      maxZoom: 19,
-    }).addTo(map);
-
-    const layer = L.layerGroup().addTo(map);
+    const tileGroup = L.layerGroup().addTo(map);
+    const markerLayer = L.layerGroup().addTo(map);
     mapRef.current = map;
-    layerRef.current = layer;
+    tileGroupRef.current = tileGroup;
+    layerRef.current = markerLayer;
 
     map.on('click', (ev: L.LeafletMouseEvent) => {
       onClickRef.current?.(ev.latlng.lat, ev.latlng.lng);
@@ -113,11 +115,41 @@ export function LeafletMapView({
       resizeObserver.disconnect();
       map.remove();
       mapRef.current = null;
+      tileGroupRef.current = null;
       layerRef.current = null;
     };
     // Intentionally mounted once; camera moves are driven by focusTarget
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Switch between Street (OpenStreetMap) and Satellite (Esri World Imagery + Labels)
+  useEffect(() => {
+    const tileGroup = tileGroupRef.current;
+    if (!tileGroup) return;
+    tileGroup.clearLayers();
+
+    if (mapMode === 'satellite') {
+      L.tileLayer(
+        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        {
+          attribution: 'Tiles &copy; Esri, Maxar, Earthstar Geographics',
+          maxZoom: 19,
+        }
+      ).addTo(tileGroup);
+      L.tileLayer(
+        'https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+        {
+          maxZoom: 19,
+          opacity: 0.85,
+        }
+      ).addTo(tileGroup);
+    } else {
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '&copy; OpenStreetMap contributors',
+        maxZoom: 19,
+      }).addTo(tileGroup);
+    }
+  }, [mapMode]);
 
   // Update crosshair cursor when repinning
   useEffect(() => {

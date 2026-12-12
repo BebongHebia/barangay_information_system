@@ -7,13 +7,14 @@ import {
   Pin,
   useMap,
 } from '@vis.gl/react-google-maps';
-import { Building2, ExternalLink, Home, Landmark, Search, X } from 'lucide-react';
+import { Building2, ExternalLink, Home, Landmark, Layers, Search, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type { Household, UserRole } from '../types';
-import { LeafletMapView, type LeafletPin } from './LeafletMapView';
+import { LeafletMapView, type LeafletPin, type MapViewMode } from './LeafletMapView';
 import {
   DEFAULT_MAP_CENTER,
   GOOGLE_MAPS_API_KEY,
+  MapTypeSync,
   signalGoogleMapsFailed,
   useGoogleMapsAvailable,
 } from './LocationPickerMap';
@@ -137,6 +138,7 @@ export function GisModule({
   const canEditCoords = activeRole === 'Admin' || activeRole === 'Clerk';
   const googleAvailable = useGoogleMapsAvailable();
   const [preferOsm, setPreferOsm] = useState(false);
+  const [mapViewMode, setMapViewMode] = useState<MapViewMode>('roadmap');
   const useGoogle = googleAvailable && !preferOsm;
 
   async function loadGis() {
@@ -622,8 +624,29 @@ export function GisModule({
 
         {/* Interactive Map Viewport (Google Maps primary, OpenStreetMap/Leaflet automatic fallback for localhost) */}
         <div className="lg:col-span-8 bg-white border border-slate-200 rounded-lg overflow-hidden h-[620px] relative">
-          {googleAvailable && (
-            <div className="absolute top-3 right-3 z-[1000]">
+          <div className="absolute top-3 right-3 z-[1000] flex items-center gap-2">
+            <div className="inline-flex items-center p-0.5 bg-white/95 border border-slate-300 rounded-md shadow-sm">
+              <button
+                type="button"
+                onClick={() => setMapViewMode('roadmap')}
+                className={`px-2.5 py-1 text-[11px] font-semibold rounded cursor-pointer whitespace-nowrap ${
+                  mapViewMode === 'roadmap' ? 'bg-[#0F2137] text-white' : 'text-[#0F2137] hover:bg-slate-100'
+                }`}
+              >
+                Map
+              </button>
+              <button
+                type="button"
+                onClick={() => setMapViewMode('satellite')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded cursor-pointer whitespace-nowrap ${
+                  mapViewMode === 'satellite' ? 'bg-[#0F2137] text-white' : 'text-[#0F2137] hover:bg-slate-100'
+                }`}
+              >
+                <Layers className="w-3 h-3" />
+                Satellite
+              </button>
+            </div>
+            {googleAvailable && (
               <button
                 type="button"
                 onClick={() => setPreferOsm((v) => !v)}
@@ -631,12 +654,12 @@ export function GisModule({
               >
                 {preferOsm ? 'Switch to Google Maps' : 'Switch to OpenStreetMap'}
               </button>
-            </div>
-          )}
+            )}
+          </div>
 
           {useGoogle ? (
             <APIProvider
-              apiKey={MAPS_API_KEY}
+              apiKey={GOOGLE_MAPS_API_KEY}
               libraries={['marker']}
               language="en"
               region="PH"
@@ -646,6 +669,8 @@ export function GisModule({
                 mapId="DEMO_MAP_ID"
                 defaultCenter={DEFAULT_CENTER}
                 defaultZoom={16}
+                mapTypeId={mapViewMode === 'satellite' ? 'hybrid' : 'roadmap'}
+                mapTypeControl={false}
                 gestureHandling="greedy"
                 internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
                 className="w-full h-full"
@@ -659,6 +684,7 @@ export function GisModule({
                 }}
               >
                 <CameraController lat={focusLat} lng={focusLng} zoom={focusZoom} />
+                <MapTypeSync mode={mapViewMode} />
 
                 {showHouseholds &&
                   (data?.households || []).map((hh) => {
@@ -738,6 +764,7 @@ export function GisModule({
                 zoom={16}
                 pins={leafletPins}
                 focusTarget={leafletFocusTarget}
+                mapMode={mapViewMode}
                 crosshair={Boolean(repinningHousehold)}
                 onSelectPin={handleSelectLeafletPin}
                 onMapClick={(lat, lng) => {

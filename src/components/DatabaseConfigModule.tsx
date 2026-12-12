@@ -47,9 +47,9 @@ function formatBytes(bytes: number): string {
 }
 
 function formatModeLabel(mode: DatabaseMode): string {
-  if (mode === 'dual') return 'Dual (MySQL + JSON Mirror)';
+  if (mode === 'dual') return 'MySQL → JSON (Primary)';
   if (mode === 'mysql') return 'MySQL Only';
-  return 'JSON Data File';
+  return 'JSON Fallback / Local';
 }
 
 export function DatabaseConfigModule({ onSessionWiped }: DatabaseConfigModuleProps) {
@@ -69,6 +69,7 @@ export function DatabaseConfigModule({ onSessionWiped }: DatabaseConfigModulePro
   const [preserveSystemSettings, setPreserveSystemSettings] = useState(true);
   const [wipeModalOpen, setWipeModalOpen] = useState(false);
   const [wipeConfirmPhrase, setWipeConfirmPhrase] = useState('');
+  const [wipeFeedback, setWipeFeedback] = useState<{ kind: 'success' | 'warning' | 'error'; text: string } | null>(null);
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState('');
@@ -266,11 +267,13 @@ export function DatabaseConfigModule({ onSessionWiped }: DatabaseConfigModulePro
     }
     setError('');
     setNotice('');
+    setWipeFeedback(null);
     setBusyAction('wipe');
     try {
       const res = await apiFetch<{
         ok: boolean;
         wipedTargets: Array<'json' | 'mysql'>;
+        mysqlTablesWiped?: number;
         skippedMysqlReason?: string;
         loggedOut: boolean;
         message: string;
@@ -278,6 +281,7 @@ export function DatabaseConfigModule({ onSessionWiped }: DatabaseConfigModulePro
       }>('/api/admin/database/wipe', {
         method: 'POST',
         body: JSON.stringify({
+          ...buildPayload(),
           target: wipeTarget,
           preserveAdminAccount,
           preserveSystemSettings,
@@ -296,12 +300,16 @@ export function DatabaseConfigModule({ onSessionWiped }: DatabaseConfigModulePro
       }
       if (res.skippedMysqlReason) {
         setError(res.message);
+        setWipeFeedback({ kind: 'warning', text: res.message });
       } else {
         setNotice(res.message);
+        setWipeFeedback({ kind: 'success', text: res.message });
       }
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to wipe database records.';
       setWipeModalOpen(false);
-      setError(err instanceof Error ? err.message : 'Unable to wipe database records.');
+      setError(msg);
+      setWipeFeedback({ kind: 'error', text: msg });
     } finally {
       setBusyAction(null);
     }
@@ -433,8 +441,8 @@ export function DatabaseConfigModule({ onSessionWiped }: DatabaseConfigModulePro
               Engine Mode & MySQL Connection
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Control whether BMIS runs on Dual Mode (MySQL primary + live JSON mirror), MySQL only,
-              or the local JSON data file.
+              Localhost MySQL acts as the primary database by default, continuously reflecting its
+              exact state into <code className="font-mono">data/bis_db.json</code> (MySQL → JSON).
             </p>
           </div>
 
@@ -448,18 +456,18 @@ export function DatabaseConfigModule({ onSessionWiped }: DatabaseConfigModulePro
                 [
                   {
                     value: 'dual',
-                    title: 'Dual (MySQL + JSON)',
-                    desc: 'MySQL primary with live mirror to data/bis_db.json',
+                    title: 'MySQL → JSON (Primary)',
+                    desc: 'MySQL is source of truth; data/bis_db.json reflects MySQL live',
                   },
                   {
                     value: 'mysql',
                     title: 'MySQL Only',
-                    desc: 'Direct MySQL queries using mysql2 connection pool',
+                    desc: 'Direct MySQL queries without updating the JSON reflection file',
                   },
                   {
                     value: 'json',
-                    title: 'JSON Data File',
-                    desc: 'Local file persistence in data/bis_db.json',
+                    title: 'JSON Fallback Only',
+                    desc: 'Standalone local file mode using data/bis_db.json',
                   },
                 ] as const
               ).map((opt) => {
@@ -643,11 +651,11 @@ export function DatabaseConfigModule({ onSessionWiped }: DatabaseConfigModulePro
         <div className="xl:col-span-2 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
           <div className="border-b border-slate-100 pb-4">
             <h2 className="font-display text-base font-bold text-[#0F2137]">
-              Dual Storage Sync & Record Parity
+              MySQL → JSON Reflection Parity
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Compare live active table rows against <code className="font-mono">data/bis_db.json</code>{' '}
-              or trigger a manual two-way sync.
+              <code className="font-mono">data/bis_db.json</code> automatically mirrors MySQL after
+              every change and refresh. You can also force a reflection or restore from JSON.
             </p>
           </div>
 
@@ -656,23 +664,23 @@ export function DatabaseConfigModule({ onSessionWiped }: DatabaseConfigModulePro
               type="button"
               onClick={() => handleSync('mysql-to-json')}
               disabled={busyAction !== null}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-medium text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg cursor-pointer whitespace-nowrap disabled:opacity-50"
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg cursor-pointer whitespace-nowrap disabled:opacity-50"
             >
-              <ArrowLeftRight className="w-3.5 h-3.5 text-[#1D4ED8]" />
+              <ArrowLeftRight className="w-3.5 h-3.5" />
               {busyAction === 'mysql-to-json'
-                ? 'Syncing MySQL → JSON...'
-                : 'Sync MySQL → JSON Data File'}
+                ? 'Refreshing Reflection...'
+                : 'Refresh Reflection (MySQL → JSON)'}
             </button>
             <button
               type="button"
               onClick={() => handleSync('json-to-mysql')}
               disabled={busyAction !== null}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-medium text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg cursor-pointer whitespace-nowrap disabled:opacity-50"
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg cursor-pointer whitespace-nowrap disabled:opacity-50"
             >
-              <ArrowLeftRight className="w-3.5 h-3.5 text-emerald-700" />
+              <ArrowLeftRight className="w-3.5 h-3.5 text-slate-500" />
               {busyAction === 'json-to-mysql'
-                ? 'Syncing JSON → MySQL...'
-                : 'Sync JSON Data File → MySQL'}
+                ? 'Restoring JSON → MySQL...'
+                : 'Restore Backup (JSON → MySQL)'}
             </button>
           </div>
 
@@ -738,6 +746,27 @@ export function DatabaseConfigModule({ onSessionWiped }: DatabaseConfigModulePro
             Backup First
           </button>
         </div>
+
+        {wipeFeedback && (
+          <div
+            className={`px-4 py-3 rounded-lg border text-xs flex items-start gap-2.5 ${
+              wipeFeedback.kind === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : wipeFeedback.kind === 'warning'
+                  ? 'bg-amber-50 border-amber-200 text-amber-900'
+                  : 'bg-red-50 border-red-200 text-red-800'
+            }`}
+          >
+            {wipeFeedback.kind === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            ) : wipeFeedback.kind === 'warning' ? (
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            ) : (
+              <XCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+            )}
+            <span>{wipeFeedback.text}</span>
+          </div>
+        )}
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="lg:col-span-2 space-y-4">

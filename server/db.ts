@@ -127,14 +127,12 @@ function getEffectiveMysqlPassword(overridePassword?: string): string {
 
 function loadInitialConfig(): DbRuntimeConfig {
   const envMode = normalizeMode(process.env.DB_CLIENT);
-  const hasMysqlEnv = Boolean(
-    (process.env.MYSQL_HOST || '').trim() &&
-      (process.env.MYSQL_USER || '').trim() &&
-      (process.env.MYSQL_DATABASE || '').trim()
-  );
 
+  // Default to 'dual' (MySQL -> JSON): localhost MySQL is the primary database
+  // and data/bis_db.json is maintained as its live reflection (with graceful JSON
+  // fallback only when MySQL is unreachable).
   const envDefaults: DbRuntimeConfig = {
-    mode: envMode || (hasMysqlEnv ? 'dual' : 'json'),
+    mode: envMode || 'dual',
     mysqlHost: (process.env.MYSQL_HOST || 'localhost').trim(),
     mysqlPort: Number(process.env.MYSQL_PORT || 3306) || 3306,
     mysqlUser: (process.env.MYSQL_USER || 'root').trim(),
@@ -213,6 +211,10 @@ function writeJsonSnapshotFile(data: Record<string, any>): void {
     _meta: {
       database: activeConfig.mysqlDatabase || 'bis_db',
       engine: activeMode,
+      direction: useMysqlRuntime() ? 'mysql->json' : 'json-fallback',
+      primary: useMysqlRuntime()
+        ? `${activeConfig.mysqlHost}:${activeConfig.mysqlPort}/${activeConfig.mysqlDatabase}`
+        : 'data/bis_db.json',
       schemaVersion: 1,
       updatedAt: nowIso,
     },
@@ -321,17 +323,18 @@ async function loadSnapshotIntoMysql(pool: mysql.Pool, snapshot: Record<string, 
   }
 }
 
-function scheduleJsonMirrorFromMysql(): void {
+async function syncJsonMirrorFromMysql(): Promise<void> {
   if (activeMode !== 'dual' || !activeConfig.autoSyncJson || !mysqlPool) return;
-  mirrorChain = mirrorChain
-    .then(async () => {
-      if (!mysqlPool || activeMode !== 'dual') return;
-      const snapshot = await dumpMysqlToSnapshot(mysqlPool);
-      writeJsonSnapshotFile(snapshot);
-    })
-    .catch((err) => {
-      console.warn('[BMIS Dual Sync Warning]', err instanceof Error ? err.message : err);
-    });
+  const run = mirrorChain.then(async () => {
+    if (!mysqlPool || activeMode !== 'dual' || !activeConfig.autoSyncJson) return;
+    const snapshot = await dumpMysqlToSnapshot(mysqlPool);
+    writeJsonSnapshotFile(snapshot);
+    loadSnapshotIntoMemSqlite(snapshot);
+  });
+  mirrorChain = run.catch((err) => {
+    console.warn('[BMIS MySQL -> JSON Mirror Warning]', err instanceof Error ? err.message : err);
+  });
+  await mirrorChain;
 }
 
 function wrapMysqlConnection(conn: mysql.PoolConnection): QueryExecutor {
@@ -400,7 +403,7 @@ export const db: QueryExecutor & {
   async run(sql: string, ...params: unknown[]): Promise<RunResult> {
     if (useMysqlRuntime()) {
       const [result] = await mysqlPool!.execute<mysql.ResultSetHeader>(sql, normalizeParams(params));
-      scheduleJsonMirrorFromMysql();
+      await syncJsonMirrorFromMysql();
       return {
         changes: Number(result.affectedRows || 0),
         lastInsertRowid: Number(result.insertId || 0),
@@ -420,7 +423,7 @@ export const db: QueryExecutor & {
         await conn.beginTransaction();
         const result = await fn(wrapMysqlConnection(conn));
         await conn.commit();
-        scheduleJsonMirrorFromMysql();
+        await syncJsonMirrorFromMysql();
         return result;
       } catch (err) {
         try {
@@ -1490,6 +1493,13 @@ async function connectAndInitializeMysqlPool(
     connectTimeout: 5000,
   });
 
+  const [beforeRows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT COUNT(*) AS cnt FROM information_schema.tables
+     WHERE LOWER(table_schema) = LOWER(?) AND TABLE_TYPE = 'BASE TABLE'`,
+    [dbName]
+  );
+  const tablesBefore = Number(beforeRows[0]?.cnt || 0);
+
   for (const stmt of MYSQL_DDL_STATEMENTS) {
     await pool.query(stmt);
   }
@@ -1498,21 +1508,20 @@ async function connectAndInitializeMysqlPool(
   const version = String(verRows[0]?.version || 'MySQL');
 
   const [tblRows] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT COUNT(*) AS cnt FROM information_schema.tables WHERE table_schema = ?`,
+    `SELECT COUNT(*) AS cnt FROM information_schema.tables
+     WHERE LOWER(table_schema) = LOWER(?) AND TABLE_TYPE = 'BASE TABLE'`,
     [dbName]
   );
   const tablesReady = Number(tblRows[0]?.cnt || TABLE_ORDER.length);
 
   await pool.execute('INSERT IGNORE INTO systemSettings (id, updatedAt) VALUES (1, ?)', [nowUtcDatetime()]);
 
-  const [hhCntRows] = await pool.query<mysql.RowDataPacket[]>('SELECT COUNT(*) AS cnt FROM household');
-  const [userCntRows] = await pool.query<mysql.RowDataPacket[]>('SELECT COUNT(*) AS cnt FROM users');
-  const isMysqlEmpty = Number(hhCntRows[0]?.cnt || 0) === 0 && Number(userCntRows[0]?.cnt || 0) === 0;
-
   let migratedFromJson = false;
   let seededFresh = false;
 
-  if (isMysqlEmpty) {
+  // Only populate MySQL when initializing a brand-new schema (0 tables previously).
+  // If tables already exist (even when emptied/wiped), MySQL remains the source of truth.
+  if (tablesBefore === 0) {
     if (syncFromJsonIfEmpty && fs.existsSync(JSON_DB_PATH)) {
       const jsonSnapshot = JSON.parse(fs.readFileSync(JSON_DB_PATH, 'utf-8')) as Record<string, any>;
       await loadSnapshotIntoMysql(pool, jsonSnapshot);
@@ -1560,13 +1569,11 @@ export async function initDatabase(): Promise<{
   ensureDataDir();
   activeConfig = loadInitialConfig();
 
-  // Always load/prepare the JSON data file store first so it exists and can act as dual mirror or fallback
-  await initJsonFileStore();
-
   if (activeConfig.mode === 'mysql' || activeConfig.mode === 'dual') {
     const pw = getEffectiveMysqlPassword();
     try {
-      const res = await connectAndInitializeMysqlPool(activeConfig, pw, true);
+      // Connect to MySQL first as the authoritative primary database (never push old JSON into MySQL on startup)
+      const res = await connectAndInitializeMysqlPool(activeConfig, pw, false);
       mysqlPool = res.pool;
       activeMode = activeConfig.mode;
       lastMysqlStatus = {
@@ -1577,21 +1584,21 @@ export async function initDatabase(): Promise<{
         lastCheckedAt: new Date().toISOString(),
       };
 
-      if (activeMode === 'dual') {
+      if (activeMode === 'dual' && activeConfig.autoSyncJson) {
         const snapshot = await dumpMysqlToSnapshot(mysqlPool);
         writeJsonSnapshotFile(snapshot);
+        loadSnapshotIntoMemSqlite(snapshot);
       }
 
-      const detailNote = res.migratedFromJson
-        ? 'Imported existing JSON data into MySQL bis_db.'
-        : res.seededFresh
-          ? 'Seeded fresh barangay records into MySQL.'
-          : 'Schema & records verified.';
-      lastInitiationMessage = `MySQL database initiation completed (${activeConfig.mysqlUser}@${activeConfig.mysqlHost}:${activeConfig.mysqlPort}/${activeConfig.mysqlDatabase}). ${detailNote}`;
+      const detailNote = res.seededFresh
+        ? 'Created brand-new schema, seeded initial records in MySQL, and reflected to data/bis_db.json.'
+        : 'MySQL schema verified and reflected to data/bis_db.json (MySQL -> JSON).';
+      lastInitiationMessage = `MySQL primary connected (${activeConfig.mysqlUser}@${activeConfig.mysqlHost}:${activeConfig.mysqlPort}/${activeConfig.mysqlDatabase}). ${detailNote}`;
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       mysqlPool = null;
       activeMode = 'json';
+      await initJsonFileStore();
       lastMysqlStatus = {
         connected: false,
         version: null,
@@ -1599,10 +1606,11 @@ export async function initDatabase(): Promise<{
         tablesReady: 0,
         lastCheckedAt: new Date().toISOString(),
       };
-      lastInitiationMessage = `MySQL connection failed (${reason}). Running on JSON data file (data/bis_db.json) fallback.`;
+      lastInitiationMessage = `MySQL primary unreachable (${reason}). Temporarily running on JSON fallback (data/bis_db.json).`;
     }
   } else {
     activeMode = 'json';
+    await initJsonFileStore();
     lastMysqlStatus = {
       connected: false,
       version: null,
@@ -1610,7 +1618,7 @@ export async function initDatabase(): Promise<{
       tablesReady: 0,
       lastCheckedAt: '',
     };
-    lastInitiationMessage = 'Active on JSON data file database (data/bis_db.json).';
+    lastInitiationMessage = 'Active on standalone JSON data file (data/bis_db.json).';
   }
 
   initialized = true;
@@ -1724,7 +1732,7 @@ export async function initializeMysqlAndOptionallyActivate(input: {
   }
   const pw = getEffectiveMysqlPassword();
 
-  const res = await connectAndInitializeMysqlPool(nextCfg, pw, true);
+  const res = await connectAndInitializeMysqlPool(nextCfg, pw, false);
   if (mysqlPool) {
     try {
       await mysqlPool.end();
@@ -1742,9 +1750,10 @@ export async function initializeMysqlAndOptionallyActivate(input: {
   }
   saveNonSecretConfig(activeConfig);
 
-  if (activeMode === 'dual') {
+  if (activeMode === 'dual' && activeConfig.autoSyncJson) {
     const snapshot = await dumpMysqlToSnapshot(mysqlPool);
     writeJsonSnapshotFile(snapshot);
+    loadSnapshotIntoMemSqlite(snapshot);
   }
 
   lastMysqlStatus = {
@@ -1755,7 +1764,7 @@ export async function initializeMysqlAndOptionallyActivate(input: {
     lastCheckedAt: new Date().toISOString(),
   };
 
-  const msg = `MySQL initiation completed for ${activeConfig.mysqlUser}@${activeConfig.mysqlHost}:${activeConfig.mysqlPort}/${activeConfig.mysqlDatabase} (${res.tablesReady} tables ready).`;
+  const msg = `MySQL primary initialized (${activeConfig.mysqlUser}@${activeConfig.mysqlHost}:${activeConfig.mysqlPort}/${activeConfig.mysqlDatabase}, ${res.tablesReady} tables ready) and reflected to data/bis_db.json (MySQL -> JSON).`;
   lastInitiationMessage = msg;
 
   return {
@@ -1809,9 +1818,9 @@ export async function updateDatabaseConfiguration(input: {
     return { message: lastInitiationMessage, diagnostics: await getDatabaseDiagnostics() };
   }
 
-  // Switching to 'mysql' or 'dual': verify connection & ensure schema before flipping!
+  // Switching to 'mysql' or 'dual': connect to MySQL as authoritative primary & reflect -> JSON
   const pw = getEffectiveMysqlPassword();
-  const res = await connectAndInitializeMysqlPool(nextCfg, pw, true);
+  const res = await connectAndInitializeMysqlPool(nextCfg, pw, false);
   if (mysqlPool) {
     try {
       await mysqlPool.end();
@@ -1824,9 +1833,10 @@ export async function updateDatabaseConfiguration(input: {
   activeMode = nextCfg.mode;
   saveNonSecretConfig(activeConfig);
 
-  if (activeMode === 'dual') {
+  if (activeMode === 'dual' && activeConfig.autoSyncJson) {
     const snapshot = await dumpMysqlToSnapshot(mysqlPool);
     writeJsonSnapshotFile(snapshot);
+    loadSnapshotIntoMemSqlite(snapshot);
   }
 
   lastMysqlStatus = {
@@ -1839,8 +1849,8 @@ export async function updateDatabaseConfiguration(input: {
 
   lastInitiationMessage =
     activeMode === 'dual'
-      ? `Dual Database active: MySQL (${activeConfig.mysqlDatabase}) + live JSON mirror (data/bis_db.json).`
-      : `MySQL Database active (${activeConfig.mysqlUser}@${activeConfig.mysqlHost}:${activeConfig.mysqlPort}/${activeConfig.mysqlDatabase}).`;
+      ? `MySQL -> JSON active: MySQL (${activeConfig.mysqlDatabase}) is primary and data/bis_db.json reflects MySQL live.`
+      : `MySQL-only mode active (${activeConfig.mysqlUser}@${activeConfig.mysqlHost}:${activeConfig.mysqlPort}/${activeConfig.mysqlDatabase}).`;
 
   return { message: lastInitiationMessage, diagnostics: await getDatabaseDiagnostics() };
 }
@@ -1902,40 +1912,74 @@ async function wipeMysqlConnectionTables(
   dbName: string,
   snapshot: Record<string, any[]>,
   preserveSystemSettings: boolean
-): Promise<void> {
+): Promise<number> {
   const [existingRows] = await conn.query<mysql.RowDataPacket[]>(
-    'SELECT TABLE_NAME AS tableName FROM information_schema.tables WHERE table_schema = ?',
+    `SELECT TABLE_NAME AS tableName
+     FROM information_schema.tables
+     WHERE LOWER(table_schema) = LOWER(?) AND TABLE_TYPE = 'BASE TABLE'`,
     [dbName]
   );
-  const existingSet = new Set(existingRows.map((r) => String(r.tableName)));
+
+  // Map lowercase table name -> actual table name(s) in MySQL so Windows/macOS
+  // lower_case_table_names=1/2 installations match every camelCase table in TABLE_ORDER
+  const existingByLower = new Map<string, string[]>();
+  for (const row of existingRows) {
+    const rawName = row.tableName ?? row.TABLE_NAME ?? Object.values(row)[0];
+    if (typeof rawName !== 'string' || !/^[a-zA-Z0-9_]+$/.test(rawName)) continue;
+    const key = rawName.toLowerCase();
+    const list = existingByLower.get(key) || [];
+    list.push(rawName);
+    existingByLower.set(key, list);
+  }
+
+  const wipedActualTables: string[] = [];
 
   await conn.query('SET FOREIGN_KEY_CHECKS = 0');
+  await conn.query('SET @bmis_prev_safe_updates = @@SQL_SAFE_UPDATES');
+  await conn.query('SET SQL_SAFE_UPDATES = 0');
   try {
     await conn.beginTransaction();
     for (const tbl of [...TABLE_ORDER].reverse()) {
-      if (!existingSet.has(tbl)) continue;
-      await conn.query(`DELETE FROM \`${tbl}\``);
+      const matches = existingByLower.get(tbl.toLowerCase());
+      if (!matches || matches.length === 0) continue;
+      for (const actualTbl of matches) {
+        await conn.query(`DELETE FROM \`${actualTbl}\``);
+        wipedActualTables.push(actualTbl);
+      }
     }
     for (const tbl of TABLE_ORDER) {
-      if (!existingSet.has(tbl)) continue;
+      const matches = existingByLower.get(tbl.toLowerCase());
+      if (!matches || matches.length === 0) continue;
       const rows = Array.isArray(snapshot[tbl]) ? snapshot[tbl] : [];
       if (rows.length === 0) continue;
-      const [colRows] = await conn.query<mysql.RowDataPacket[]>(`SHOW COLUMNS FROM \`${tbl}\``);
-      const validCols = colRows.map((c) => String(c.Field));
-      const colList = validCols.filter((c) => c in rows[0]);
-      if (colList.length === 0) continue;
-      const quotedCols = colList.map((c) => `\`${c}\``).join(', ');
-      const placeholders = colList.map(() => '?').join(', ');
-      const sql = `INSERT INTO \`${tbl}\` (${quotedCols}) VALUES (${placeholders})`;
+      const actualTbl = matches[0];
+      const [colRows] = await conn.query<mysql.RowDataPacket[]>(`SHOW COLUMNS FROM \`${actualTbl}\``);
+      const validCols = colRows.map((c) => String(c.Field ?? c.FIELD));
+      const rowKeyByLower = new Map<string, string>();
+      for (const k of Object.keys(rows[0])) {
+        rowKeyByLower.set(k.toLowerCase(), k);
+      }
+      const mappedCols = validCols
+        .map((dbCol) => ({ dbCol, srcKey: rowKeyByLower.get(dbCol.toLowerCase()) }))
+        .filter((pair): pair is { dbCol: string; srcKey: string } => Boolean(pair.srcKey));
+      if (mappedCols.length === 0) continue;
+      const quotedCols = mappedCols.map((p) => `\`${p.dbCol}\``).join(', ');
+      const placeholders = mappedCols.map(() => '?').join(', ');
+      const sql = `INSERT INTO \`${actualTbl}\` (${quotedCols}) VALUES (${placeholders})`;
       for (const row of rows) {
         await conn.execute(
           sql,
-          colList.map((c) => (row[c] === undefined ? null : row[c]))
+          mappedCols.map((p) => (row[p.srcKey] === undefined ? null : row[p.srcKey]))
         );
       }
     }
-    if (!preserveSystemSettings && existingSet.has('systemSettings')) {
-      await conn.execute('INSERT IGNORE INTO systemSettings (id, updatedAt) VALUES (1, ?)', [nowUtcDatetime()]);
+    if (!preserveSystemSettings) {
+      const settingsMatches = existingByLower.get('systemsettings');
+      if (settingsMatches && settingsMatches.length > 0) {
+        await conn.execute(`INSERT IGNORE INTO \`${settingsMatches[0]}\` (id, updatedAt) VALUES (1, ?)`, [
+          nowUtcDatetime(),
+        ]);
+      }
     }
     await conn.commit();
   } catch (err) {
@@ -1951,16 +1995,24 @@ async function wipeMysqlConnectionTables(
     } catch {
       // ignore
     }
+    try {
+      await conn.query('SET SQL_SAFE_UPDATES = IFNULL(@bmis_prev_safe_updates, 0)');
+    } catch {
+      // ignore
+    }
   }
 
-  for (const tbl of TABLE_ORDER) {
-    if (!existingSet.has(tbl) || NON_AUTO_INC_TABLES.has(tbl)) continue;
+  for (const actualTbl of wipedActualTables) {
+    if (NON_AUTO_INC_TABLES.has(actualTbl) || NON_AUTO_INC_TABLES.has(actualTbl.toLowerCase())) continue;
+    if (actualTbl.toLowerCase() === 'systemsettings') continue;
     try {
-      await conn.query(`ALTER TABLE \`${tbl}\` AUTO_INCREMENT = 1`);
+      await conn.query(`ALTER TABLE \`${actualTbl}\` AUTO_INCREMENT = 1`);
     } catch {
       // ignore tables where auto-increment reset is unsupported
     }
   }
+
+  return wipedActualTables.length;
 }
 
 export async function wipeDatabaseData(options: {
@@ -1969,9 +2021,15 @@ export async function wipeDatabaseData(options: {
   preserveSystemSettings: boolean;
   currentUserId?: number;
   currentSessionTokenHash?: string;
+  mysqlHost?: string;
+  mysqlPort?: number;
+  mysqlUser?: string;
+  mysqlDatabase?: string;
+  mysqlPassword?: string;
 }): Promise<{
   ok: boolean;
   wipedTargets: Array<'json' | 'mysql'>;
+  mysqlTablesWiped: number;
   skippedMysqlReason?: string;
   loggedOut: boolean;
   message: string;
@@ -2006,14 +2064,33 @@ export async function wipeDatabaseData(options: {
   const wantsJson = options.target === 'json' || options.target === 'both';
   const wantsMysql = options.target === 'mysql' || options.target === 'both';
   const wipedTargets: Array<'json' | 'mysql'> = [];
+  let mysqlTablesWiped = 0;
   let skippedMysqlReason: string | undefined;
 
+  const targetHost = (options.mysqlHost || activeConfig.mysqlHost || 'localhost').trim();
+  const targetPort = Number(options.mysqlPort || activeConfig.mysqlPort || 3306) || 3306;
+  const targetUser = (options.mysqlUser || activeConfig.mysqlUser || 'root').trim();
+  const dbName = validateDatabaseName(options.mysqlDatabase || activeConfig.mysqlDatabase || 'bis_db');
+  const pw = getEffectiveMysqlPassword(
+    options.mysqlPassword && options.mysqlPassword.length > 0 ? options.mysqlPassword : undefined
+  );
+  const matchesActivePool =
+    mysqlPool !== null &&
+    targetHost === activeConfig.mysqlHost &&
+    targetPort === activeConfig.mysqlPort &&
+    targetUser === activeConfig.mysqlUser &&
+    dbName.toLowerCase() === activeConfig.mysqlDatabase.toLowerCase();
+
   if (wantsMysql) {
-    const dbName = validateDatabaseName(activeConfig.mysqlDatabase || 'bis_db');
-    if (mysqlPool) {
+    if (matchesActivePool && mysqlPool) {
       const conn = await mysqlPool.getConnection();
       try {
-        await wipeMysqlConnectionTables(conn, dbName, emptySnapshot, options.preserveSystemSettings);
+        mysqlTablesWiped = await wipeMysqlConnectionTables(
+          conn,
+          dbName,
+          emptySnapshot,
+          options.preserveSystemSettings
+        );
         wipedTargets.push('mysql');
       } finally {
         conn.release();
@@ -2022,22 +2099,31 @@ export async function wipeDatabaseData(options: {
       let tempConn: mysql.Connection | null = null;
       try {
         tempConn = await mysql.createConnection({
-          host: activeConfig.mysqlHost.trim() || 'localhost',
-          port: Number(activeConfig.mysqlPort) || 3306,
-          user: activeConfig.mysqlUser.trim() || 'root',
-          password: getEffectiveMysqlPassword(),
+          host: targetHost,
+          port: targetPort,
+          user: targetUser,
+          password: pw,
           charset: 'utf8mb4',
-          connectTimeout: 3000,
+          connectTimeout: 5000,
         });
         const [dbRows] = await tempConn.query<mysql.RowDataPacket[]>(
-          'SELECT SCHEMA_NAME FROM information_schema.schemata WHERE SCHEMA_NAME = ?',
+          'SELECT SCHEMA_NAME AS schemaName FROM information_schema.schemata WHERE LOWER(SCHEMA_NAME) = LOWER(?)',
           [dbName]
         );
         if (dbRows.length === 0) {
           throw new Error(`MySQL database "${dbName}" does not exist yet.`);
         }
-        await tempConn.changeUser({ database: dbName });
-        await wipeMysqlConnectionTables(tempConn, dbName, emptySnapshot, options.preserveSystemSettings);
+        const actualDbName = String(dbRows[0].schemaName ?? dbRows[0].SCHEMA_NAME ?? dbName);
+        if (!/^[a-zA-Z0-9_]+$/.test(actualDbName)) {
+          throw new Error('Invalid MySQL database identifier.');
+        }
+        await tempConn.query(`USE \`${actualDbName}\``);
+        mysqlTablesWiped = await wipeMysqlConnectionTables(
+          tempConn,
+          actualDbName,
+          emptySnapshot,
+          options.preserveSystemSettings
+        );
         wipedTargets.push('mysql');
       } catch (err) {
         const reason = err instanceof Error ? err.message : 'Unable to connect to MySQL server.';
@@ -2070,13 +2156,23 @@ export async function wipeDatabaseData(options: {
     }
     dumpMemSqliteToJson();
     wipedTargets.push('json');
+  } else if (
+    wipedTargets.includes('mysql') &&
+    matchesActivePool &&
+    activeMode === 'dual' &&
+    activeConfig.autoSyncJson &&
+    mysqlPool
+  ) {
+    // Keep data/bis_db.json strictly reflecting the primary MySQL database after wiping MySQL
+    await syncJsonMirrorFromMysql();
+    wipedTargets.push('json');
   }
 
   const targetSummary =
     wipedTargets.length === 2
-      ? `both MySQL (${activeConfig.mysqlDatabase}) and JSON data file (data/bis_db.json)`
+      ? `both MySQL (${dbName}, ${mysqlTablesWiped} tables cleared) and reflected JSON file (data/bis_db.json)`
       : wipedTargets[0] === 'mysql'
-        ? `MySQL (${activeConfig.mysqlDatabase})`
+        ? `MySQL (${dbName}, ${mysqlTablesWiped} tables cleared)`
         : 'JSON data file (data/bis_db.json)';
 
   const keptNotes: string[] = [];
@@ -2087,23 +2183,24 @@ export async function wipeDatabaseData(options: {
       ? ` Preserved ${keptNotes.join(' and ')}.`
       : ' Complete factory reset applied (all accounts and branding cleared).';
   const skippedSuffix = skippedMysqlReason
-    ? ` MySQL (${activeConfig.mysqlDatabase}) was skipped because it could not be reached (${skippedMysqlReason}).`
+    ? ` MySQL (${dbName}) was NOT wiped because the server could not be reached (${skippedMysqlReason}).`
     : '';
 
   lastInitiationMessage = `Wiped all records from ${targetSummary}.${keptSuffix}${skippedSuffix}`;
 
   const activeEngineWasWiped = useMysqlRuntime()
-    ? wipedTargets.includes('mysql')
+    ? wipedTargets.includes('mysql') && matchesActivePool
     : wipedTargets.includes('json');
   const loggedOut = !options.preserveAdminAccount && activeEngineWasWiped;
 
   return {
     ok: true,
     wipedTargets,
+    mysqlTablesWiped,
     ...(skippedMysqlReason ? { skippedMysqlReason } : {}),
     loggedOut,
     message: lastInitiationMessage,
-    diagnostics: await getDatabaseDiagnostics(),
+    diagnostics: await getDatabaseDiagnostics(options.target !== 'json'),
   };
 }
 
@@ -2130,7 +2227,10 @@ async function getActiveTableCounts(): Promise<Record<string, number>> {
   return counts;
 }
 
-export async function getDatabaseDiagnostics() {
+export async function getDatabaseDiagnostics(refreshMirror = true) {
+  if (refreshMirror && activeMode === 'dual' && activeConfig.autoSyncJson && mysqlPool) {
+    await syncJsonMirrorFromMysql();
+  }
   let jsonSize = 0;
   let jsonExists = false;
   let jsonUpdated = lastJsonSyncAt;

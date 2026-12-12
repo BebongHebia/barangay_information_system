@@ -455,6 +455,17 @@ app.post(
       preserveAdminAccount: z.boolean().default(true),
       preserveSystemSettings: z.boolean().default(true),
       confirmPhrase: z.string().trim(),
+      mysqlHost: z.string().trim().min(1).max(160).optional(),
+      mysqlPort: z.coerce.number().int().min(1).max(65535).optional(),
+      mysqlUser: z.string().trim().min(1).max(100).optional(),
+      mysqlDatabase: z
+        .string()
+        .trim()
+        .min(1)
+        .max(64)
+        .regex(/^[a-zA-Z0-9_]+$/, 'Database name may only use letters, numbers, and underscores.')
+        .optional(),
+      mysqlPassword: z.string().max(256).optional(),
     });
     try {
       const d = schema.parse(req.body);
@@ -468,6 +479,11 @@ app.post(
         preserveSystemSettings: d.preserveSystemSettings,
         currentUserId: req.user?.id,
         currentSessionTokenHash: req.sessionTokenHash,
+        mysqlHost: d.mysqlHost,
+        mysqlPort: d.mysqlPort,
+        mysqlUser: d.mysqlUser,
+        mysqlDatabase: d.mysqlDatabase,
+        mysqlPassword: d.mysqlPassword,
       });
       if (result.loggedOut) {
         clearSessionCookie(req, res);
@@ -3275,10 +3291,10 @@ async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
     const modeLabel =
       dbInit.activeMode === 'dual'
-        ? 'DUAL (MySQL Primary + JSON Mirror)'
+        ? 'MYSQL -> JSON (MySQL Primary, Live JSON Reflection)'
         : dbInit.activeMode === 'mysql'
           ? 'MYSQL ONLY'
-          : 'JSON DATA FILE (data/bis_db.json)';
+          : 'JSON FALLBACK (data/bis_db.json)';
 
     console.log('');
     console.log('==============================================================');

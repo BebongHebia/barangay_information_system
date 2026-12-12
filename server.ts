@@ -1702,17 +1702,22 @@ app.get(
   requireRoles(...ROLES_DOCUMENTS),
   asyncHandler(async (_req, res) => {
     const rows = await db.all<Record<string, any>>(`
-      SELECT c.*, r.firstName, r.lastName
+      SELECT c.*, r.firstName, r.middleName, r.lastName, r.sex, r.bday, r.birthPlace,
+             r.civilStatus, r.citizenship, r.height, r.weight
       FROM cedulas c
       JOIN residents r ON r.code = c.resCode
       ORDER BY c.dateAcquired DESC, c.id DESC
     `);
-    res.json(
-      rows.map(({ firstName, lastName, ...c }) => ({
+    const enriched = await Promise.all(
+      rows.map(async ({ firstName, middleName, lastName, ...c }) => ({
         ...c,
+        amount: Number(c.amount),
         residentName: formatShortName(firstName, lastName),
+        residentFullName: formatFullMiddleName(firstName, middleName, lastName),
+        residentAddress: await getResidentAddressText(c.resCode),
       }))
     );
+    res.json(enriched);
   })
 );
 
@@ -1765,12 +1770,22 @@ app.post(
         req.user!.complete_name
       );
       const created = await db.get<Record<string, any>>(
-        `SELECT c.*, r.firstName, r.lastName FROM cedulas c JOIN residents r ON r.code = c.resCode WHERE c.id = ?`,
+        `SELECT c.*, r.firstName, r.middleName, r.lastName, r.sex, r.bday, r.birthPlace,
+                r.civilStatus, r.citizenship, r.height, r.weight
+         FROM cedulas c
+         JOIN residents r ON r.code = c.resCode
+         WHERE c.id = ?`,
         Number(info.lastInsertRowid)
       );
       if (created) {
-        const { firstName, lastName, ...rest } = created;
-        res.status(201).json({ ...rest, residentName: formatShortName(firstName, lastName) });
+        const { firstName, middleName, lastName, ...rest } = created;
+        res.status(201).json({
+          ...rest,
+          amount: Number(rest.amount),
+          residentName: formatShortName(firstName, lastName),
+          residentFullName: formatFullMiddleName(firstName, middleName, lastName),
+          residentAddress: await getResidentAddressText(rest.resCode),
+        });
       } else {
         res.status(201).json({ cedNo });
       }
@@ -1825,7 +1840,7 @@ app.get(
 const requestCreateSchema = z.object({
   docCode: z.string().trim().min(1),
   resCode: z.string().trim().min(1),
-  purposeType: z.string().trim().min(1).max(80),
+  purposeType: z.string().trim().min(1).max(120),
   purpose: z.string().trim().min(2).max(240),
   isBypass: z.boolean().optional().default(false),
   bypassReason: z.string().trim().max(240).optional().default(''),
@@ -1856,21 +1871,20 @@ app.post(
         return;
       }
 
-      if (d.isBypass && doc.amount > 0) {
-        if (!d.onDutyOfficial) {
-          res.status(400).json({
-            error: 'Payment bypass requires selecting an attending Kagawad / Barangay Official who authorized the fee waiver.',
-          });
-          return;
-        }
+      if (d.onDutyOfficial) {
         const off = await db.get(
           `SELECT code FROM staffOfficial WHERE code = ? AND status = 'Active'`,
           d.onDutyOfficial
         );
         if (!off) {
-          res.status(400).json({ error: 'Selected attending official is invalid or inactive.' });
+          res.status(400).json({ error: 'Selected on-duty Kagawad / Barangay Official is invalid or inactive.' });
           return;
         }
+      } else if (d.isBypass && doc.amount > 0) {
+        res.status(400).json({
+          error: 'Payment bypass requires selecting an on-duty Kagawad / Barangay Official who authorized the fee waiver.',
+        });
+        return;
       }
 
       let resolvedCedula = d.cedulaNo && d.cedulaNo.length > 0 ? d.cedulaNo : null;

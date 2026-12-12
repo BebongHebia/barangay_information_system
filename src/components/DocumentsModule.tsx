@@ -33,6 +33,55 @@ import type {
   UserRole,
 } from '../types';
 import { BarangaySeal } from './BarangaySeal';
+import { PrintableCedulaModal } from './PrintableCedulaModal';
+
+const PURPOSE_CATALOG: Record<string, string[]> = {
+  'Employment & Professional Development': [
+    'Local Job Application (Private Sector)',
+    'Government Employment (Public Sector)',
+    'First-Time Job Seeker (RA 11261)',
+    'Overseas Employment (OFW)',
+    'PRC Board Examination',
+    'Military, PNP, BFP, or BJMP Enlistment',
+    'Promotion Requirements (201 File Update)',
+  ],
+  'Business, Trade & Finance': [
+    'New Business Permit Application',
+    'Annual Business Permit Renewal',
+    'Opening a Corporate or Personal Bank Account',
+    'Commercial Loan Application',
+    'Microfinance or Livelihood Loan Application',
+    'Tricycle Franchise (MTOP/TODA) Application',
+    'E-Commerce Merchant Registration',
+  ],
+  'Government Clearances & Identification': [
+    'National Police Clearance Application',
+    'NBI Clearance Application',
+    'Philippine Passport Application (DFA)',
+    "Voter's Registration (COMELEC)",
+    'National ID / Postal ID Address Verification',
+  ],
+  'Financial Aid & Social Welfare': [
+    'Hospitalization or Medical Assistance (DSWD/Malasakit)',
+    'Scholarship or Educational Assistance Application',
+    'Burial or Funeral Assistance',
+    '4Ps or Social Amelioration Program Enrollment',
+    'Financial Assistance',
+    'Senior Citizen or PWD Card Application',
+  ],
+  'Civil, Legal & Property Logistics': [
+    'Electric, Water, or Internet Utility Connection',
+    'Fencing, Building, or Renovation Permit',
+    'Marriage License Application',
+    'Vehicle or Property Deed of Sale Verification',
+    'School or Court Certificate of Good Moral Character',
+    'Certificate to File Action (Katarungang Pambarangay)',
+  ],
+};
+
+const PURPOSE_CATEGORIES = Object.keys(PURPOSE_CATALOG);
+const DEFAULT_PURPOSE_CATEGORY = PURPOSE_CATEGORIES[0];
+const DEFAULT_PURPOSE_TYPE = PURPOSE_CATALOG[DEFAULT_PURPOSE_CATEGORY][0];
 
 interface DocumentsModuleProps {
   activeRole: UserRole;
@@ -65,8 +114,8 @@ export function DocumentsModule({ activeRole, navSection }: DocumentsModuleProps
   const [reqForm, setReqForm] = useState({
     docCode: '',
     resCode: '',
-    purposeType: 'Employment',
-    purpose: '',
+    purposeType: DEFAULT_PURPOSE_CATEGORY,
+    purpose: DEFAULT_PURPOSE_TYPE,
     isBypass: false,
     bypassReason: '',
     onDutyOfficial: '',
@@ -92,6 +141,10 @@ export function DocumentsModule({ activeRole, navSection }: DocumentsModuleProps
   // Printable Certificate Modal
   const [printTarget, setPrintTarget] = useState<DocumentRequest | null>(null);
 
+  // Cedula Print Confirmation Prompt & Printable Cedula Modal
+  const [cedulaPrintPrompt, setCedulaPrintPrompt] = useState<CedulaRecord | null>(null);
+  const [printCedulaTarget, setPrintCedulaTarget] = useState<CedulaRecord | null>(null);
+
   // New Cedula Modal
   const [cedModalOpen, setCedModalOpen] = useState(false);
   const [cedForm, setCedForm] = useState({
@@ -110,7 +163,15 @@ export function DocumentsModule({ activeRole, navSection }: DocumentsModuleProps
   const canPay = activeRole === 'Admin' || activeRole === 'Treasurer';
   const canManageTemplates = activeRole === 'Admin' || activeRole === 'Clerk';
   const canDeleteTemplate = activeRole === 'Admin';
-  const activeOfficials = officials.filter((o) => o.status === 'Active');
+  const activeOfficials = useMemo(() => {
+    return officials
+      .filter((o) => o.status === 'Active')
+      .sort((a, b) => {
+        const aIsKagawad = a.position.toLowerCase().includes('kagawad') ? 0 : 1;
+        const bIsKagawad = b.position.toLowerCase().includes('kagawad') ? 0 : 1;
+        return aIsKagawad - bIsKagawad;
+      });
+  }, [officials]);
 
   async function loadAll() {
     setLoading(true);
@@ -179,8 +240,8 @@ export function DocumentsModule({ activeRole, navSection }: DocumentsModuleProps
     setReqForm({
       docCode: documents[0]?.docCode || '',
       resCode: '',
-      purposeType: 'Employment',
-      purpose: '',
+      purposeType: DEFAULT_PURPOSE_CATEGORY,
+      purpose: DEFAULT_PURPOSE_TYPE,
       isBypass: false,
       bypassReason: '',
       onDutyOfficial: activeOfficials[0]?.code || '',
@@ -297,7 +358,7 @@ export function DocumentsModule({ activeRole, navSection }: DocumentsModuleProps
     e.preventDefault();
     setError('');
     try {
-      await apiFetch('/api/cedulas', {
+      const created = await apiFetch<CedulaRecord>('/api/cedulas', {
         method: 'POST',
         body: JSON.stringify({
           resCode: cedForm.resCode,
@@ -308,8 +369,8 @@ export function DocumentsModule({ activeRole, navSection }: DocumentsModuleProps
         }),
       });
       setCedModalOpen(false);
-      setNotice('Community Tax Certificate (Cedula) issued and logged.');
       await loadAll();
+      setCedulaPrintPrompt(created);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not issue cedula.');
     }
@@ -521,11 +582,15 @@ export function DocumentsModule({ activeRole, navSection }: DocumentsModuleProps
                             {req.hasTemplate && <span className="text-xs font-normal text-[#1D4ED8]"> · PDF tpl</span>}
                           </div>
                           <div className="text-xs text-slate-500">{req.purposeType} — {req.purpose}</div>
-                          {req.isBypass === 1 && (
+                          {req.isBypass === 1 ? (
                             <div className="text-xs text-[#15803D] mt-0.5">
                               Fee waived by {req.officialPosition || 'Kagawad'} {req.officialName}
                             </div>
-                          )}
+                          ) : req.officialName ? (
+                            <div className="text-[11px] text-slate-400 mt-0.5">
+                              On duty: {req.officialPosition || 'Official'} {req.officialName}
+                            </div>
+                          ) : null}
                         </td>
                         <td className="py-3 px-4 font-mono text-xs text-slate-600 whitespace-nowrap">
                           {req.cedulaNo || (req.cedulaBypassed ? <span className="text-slate-400 font-sans">Bypassed</span> : '—')}
@@ -688,7 +753,8 @@ export function DocumentsModule({ activeRole, navSection }: DocumentsModuleProps
                   <th className="py-3 px-4">Date Acquired</th>
                   <th className="py-3 px-4">Valid Until</th>
                   <th className="py-3 px-4">Validity</th>
-                  <th className="py-3 px-6 text-right">Amount</th>
+                  <th className="py-3 px-4 text-right">Amount</th>
+                  <th className="py-3 px-6 text-right no-print">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
@@ -708,8 +774,18 @@ export function DocumentsModule({ activeRole, navSection }: DocumentsModuleProps
                           {isValid ? 'Valid' : 'Expired'}
                         </span>
                       </td>
-                      <td className="py-3 px-6 text-right font-mono text-xs tabular-nums font-medium">
+                      <td className="py-3 px-4 text-right font-mono text-xs tabular-nums font-medium whitespace-nowrap">
                         {formatPHP(c.amount)}
+                      </td>
+                      <td className="py-3 px-6 text-right whitespace-nowrap no-print">
+                        <button
+                          type="button"
+                          onClick={() => setPrintCedulaTarget(c)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-[#0F2137] border border-slate-300 hover:bg-slate-50 rounded cursor-pointer"
+                        >
+                          <Printer className="w-3 h-3" />
+                          Print
+                        </button>
                       </td>
                     </tr>
                   );
@@ -718,9 +794,10 @@ export function DocumentsModule({ activeRole, navSection }: DocumentsModuleProps
                   <td colSpan={5} className="py-3 px-6 text-right text-xs text-slate-600">
                     Total Cedula Collection
                   </td>
-                  <td className="py-3 px-6 text-right font-mono tabular-nums text-[#0F2137]">
+                  <td className="py-3 px-4 text-right font-mono tabular-nums text-[#0F2137]">
                     {formatPHP(totalCedulaAmount)}
                   </td>
+                  <td className="no-print" />
                 </tr>
               </tbody>
             </table>
@@ -1017,21 +1094,69 @@ export function DocumentsModule({ activeRole, navSection }: DocumentsModuleProps
                 </label>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-3">
                 <div>
                   <label className="block font-medium text-slate-700 mb-1">Purpose Category *</label>
                   <select
+                    required
                     value={reqForm.purposeType}
-                    onChange={(e) => setReqForm({ ...reqForm, purposeType: e.target.value })}
+                    onChange={(e) => {
+                      const nextCategory = e.target.value;
+                      const options = PURPOSE_CATALOG[nextCategory] || [];
+                      setReqForm({
+                        ...reqForm,
+                        purposeType: nextCategory,
+                        purpose: options[0] || '',
+                      });
+                    }}
                     className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white"
                   >
-                    <option>Employment</option>
-                    <option>First Time Job Seeker</option>
-                    <option>Business</option>
-                    <option>Medical / Assistance</option>
-                    <option>Scholarship / School</option>
-                    <option>Legal / ID</option>
-                    <option>General</option>
+                    {PURPOSE_CATEGORIES.map((category) => (
+                      <option key={category} value={category}>
+                        {category}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Purpose Type *</label>
+                  <select
+                    required
+                    value={reqForm.purpose}
+                    onChange={(e) => setReqForm({ ...reqForm, purpose: e.target.value })}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white"
+                  >
+                    {(PURPOSE_CATALOG[reqForm.purposeType] || []).map((item) => (
+                      <option key={item} value={item}>
+                        {item}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">
+                    On-Duty Kagawad / Barangay Official *
+                  </label>
+                  <select
+                    required={activeOfficials.length > 0}
+                    value={reqForm.onDutyOfficial}
+                    onChange={(e) => setReqForm({ ...reqForm, onDutyOfficial: e.target.value })}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white"
+                  >
+                    <option value="">
+                      {activeOfficials.length > 0
+                        ? 'Select on-duty official...'
+                        : 'No active officials on file'}
+                    </option>
+                    {activeOfficials.map((o) => (
+                      <option key={o.code} value={o.code}>
+                        Hon. {o.fullName} — {o.position}
+                      </option>
+                    ))}
                   </select>
                 </div>
                 <div>
@@ -1046,17 +1171,6 @@ export function DocumentsModule({ activeRole, navSection }: DocumentsModuleProps
                 </div>
               </div>
 
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">Specific Purpose *</label>
-                <input
-                  required
-                  value={reqForm.purpose}
-                  onChange={(e) => setReqForm({ ...reqForm, purpose: e.target.value })}
-                  placeholder="e.g. Local employment application / PCSO patient assistance"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-md"
-                />
-              </div>
-
               {/* Payment Bypass Section (only for paid documents) */}
               {selectedDocForRequest && selectedDocForRequest.amount > 0 && (
                 <div className="pt-3 border-t border-slate-200 space-y-3">
@@ -1066,26 +1180,13 @@ export function DocumentsModule({ activeRole, navSection }: DocumentsModuleProps
                       checked={reqForm.isBypass}
                       onChange={(e) => setReqForm({ ...reqForm, isBypass: e.target.checked })}
                     />
-                    <span>Bypass Payment (Free via Attending Kagawad / Councilor Approval)</span>
+                    <span>Bypass Payment (Free via On-Duty Kagawad / Official Approval)</span>
                   </label>
                   {reqForm.isBypass && (
-                    <div className="space-y-3 bg-slate-50 border border-slate-200 rounded-md p-3">
-                      <div>
-                        <label className="block font-medium text-slate-700 mb-1">Attending Kagawad / Official *</label>
-                        <select
-                          required
-                          value={reqForm.onDutyOfficial}
-                          onChange={(e) => setReqForm({ ...reqForm, onDutyOfficial: e.target.value })}
-                          className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white"
-                        >
-                          <option value="">Select authorizing official...</option>
-                          {activeOfficials.map((o) => (
-                            <option key={o.code} value={o.code}>
-                              Hon. {o.fullName} — {o.position}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
+                    <div className="space-y-2 bg-slate-50 border border-slate-200 rounded-md p-3">
+                      <p className="text-[11px] text-slate-600">
+                        This fee waiver will be authorized under the selected On-Duty Kagawad / Barangay Official above.
+                      </p>
                       <div>
                         <label className="block font-medium text-slate-700 mb-1">Reason for Fee Waiver *</label>
                         <input
@@ -1401,6 +1502,83 @@ export function DocumentsModule({ activeRole, navSection }: DocumentsModuleProps
             </div>
           </div>
         </div>
+      )}
+
+      {/* ASK BEFORE PRINTING CEDULA MODAL */}
+      {cedulaPrintPrompt && (
+        <div
+          className="no-print fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cedula-print-prompt-title"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              setNotice(`Community Tax Certificate (${cedulaPrintPrompt.cedNo}) recorded without printing.`);
+              setCedulaPrintPrompt(null);
+            }
+          }}
+        >
+          <div className="bg-white border border-slate-200 rounded-lg max-w-md w-full shadow-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h2 id="cedula-print-prompt-title" className="font-display text-base font-bold text-[#0F2137]">
+                Print Community Tax Certificate?
+              </h2>
+              <button
+                type="button"
+                onClick={() => {
+                  setNotice(`Community Tax Certificate (${cedulaPrintPrompt.cedNo}) recorded without printing.`);
+                  setCedulaPrintPrompt(null);
+                }}
+                className="text-slate-400 hover:text-[#0F2137] cursor-pointer"
+                aria-label="Close prompt"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="px-6 py-4 text-xs text-slate-600 space-y-2 leading-relaxed">
+              <p>
+                Cedula <strong className="font-mono text-[#0F2137]">{cedulaPrintPrompt.cedNo}</strong> for{' '}
+                <strong className="text-[#0F2137]">{cedulaPrintPrompt.residentName || cedulaPrintPrompt.resCode}</strong> has been saved to the registry.
+              </p>
+              <p>
+                Would you like to print this Cedula now? Choose <strong>No, Record Only</strong> if the resident already obtained a printed Cedula from another barangay.
+              </p>
+            </div>
+            <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setNotice(`Community Tax Certificate (${cedulaPrintPrompt.cedNo}) recorded without printing.`);
+                  setCedulaPrintPrompt(null);
+                }}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-md cursor-pointer whitespace-nowrap"
+              >
+                No, Record Only
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = cedulaPrintPrompt;
+                  setCedulaPrintPrompt(null);
+                  setNotice(`Community Tax Certificate (${target.cedNo}) issued and logged.`);
+                  setPrintCedulaTarget(target);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer whitespace-nowrap"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                Yes, Print Cedula
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* PRINTABLE CEDULA MODAL */}
+      {printCedulaTarget && (
+        <PrintableCedulaModal
+          cedula={printCedulaTarget}
+          onClose={() => setPrintCedulaTarget(null)}
+        />
       )}
     </div>
   );

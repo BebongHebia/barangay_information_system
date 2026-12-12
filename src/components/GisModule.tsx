@@ -7,9 +7,16 @@ import {
   Pin,
   useMap,
 } from '@vis.gl/react-google-maps';
-import { Building2, ExternalLink, Home, Landmark, MapPin, Search, X } from 'lucide-react';
+import { Building2, ExternalLink, Home, Landmark, Search, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type { Household, UserRole } from '../types';
+import { LeafletMapView, type LeafletPin } from './LeafletMapView';
+import {
+  DEFAULT_MAP_CENTER,
+  GOOGLE_MAPS_API_KEY,
+  signalGoogleMapsFailed,
+  useGoogleMapsAvailable,
+} from './LocationPickerMap';
 
 interface GisResident {
   code: string;
@@ -65,8 +72,8 @@ type SelectedPin =
   | { kind: 'business'; item: GisBusiness }
   | { kind: 'facility'; item: GisFacility };
 
-const DEFAULT_CENTER = { lat: 14.1494, lng: 121.3145 };
-const MAPS_API_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
+const DEFAULT_CENTER = DEFAULT_MAP_CENTER;
+const MAPS_API_KEY = GOOGLE_MAPS_API_KEY;
 
 function CameraController({ lat, lng, zoom }: { lat: number | null; lng: number | null; zoom: number }) {
   const map = useMap();
@@ -128,6 +135,9 @@ export function GisModule({
   // Coordinate reassignment mode for Admin / Clerk
   const [repinningHousehold, setRepinningHousehold] = useState<Household | null>(null);
   const canEditCoords = activeRole === 'Admin' || activeRole === 'Clerk';
+  const googleAvailable = useGoogleMapsAvailable();
+  const [preferOsm, setPreferOsm] = useState(false);
+  const useGoogle = googleAvailable && !preferOsm;
 
   async function loadGis() {
     setLoading(true);
@@ -249,6 +259,171 @@ export function GisModule({
     if (!q) return true;
     return `${b.businessName} ${b.ownerName} ${b.address}`.toLowerCase().includes(q);
   });
+
+  const leafletPins = useMemo<LeafletPin[]>(() => {
+    const list: LeafletPin[] = [];
+    if (showHouseholds) {
+      for (const hh of data?.households || []) {
+        const isFocused = selectedPin?.kind === 'household' && selectedPin.item.code === hh.code;
+        list.push({
+          id: `hh:${hh.code}`,
+          lat: Number(hh.latt),
+          lng: Number(hh.long),
+          title: `${hh.lastName} Household (${hh.code})`,
+          color: isFocused ? '#1E40AF' : '#1D4ED8',
+          borderColor: '#0F2137',
+          selected: isFocused,
+          scale: isFocused ? 1.25 : 1,
+        });
+      }
+    }
+    if (showBusinesses) {
+      for (const biz of data?.businesses || []) {
+        const isFocused =
+          selectedPin?.kind === 'business' && selectedPin.item.businessCode === biz.businessCode;
+        list.push({
+          id: `biz:${biz.businessCode}`,
+          lat: Number(biz.latt),
+          lng: Number(biz.long),
+          title: biz.businessName,
+          color: '#B45309',
+          borderColor: '#78350F',
+          selected: isFocused,
+          scale: isFocused ? 1.2 : 0.95,
+        });
+      }
+    }
+    if (showFacilities) {
+      for (const fac of data?.facilities || []) {
+        const isFocused = selectedPin?.kind === 'facility' && selectedPin.item.id === fac.id;
+        list.push({
+          id: `fac:${fac.id}`,
+          lat: Number(fac.latt),
+          lng: Number(fac.long),
+          title: fac.name,
+          color: '#0F2137',
+          borderColor: '#C8A24A',
+          selected: isFocused,
+          scale: isFocused ? 1.25 : 1.05,
+        });
+      }
+    }
+    return list;
+  }, [data, showHouseholds, showBusinesses, showFacilities, selectedPin]);
+
+  const leafletFocusTarget = useMemo(
+    () =>
+      focusLat !== null && focusLng !== null
+        ? { lat: Number(focusLat), lng: Number(focusLng), zoom: focusZoom }
+        : null,
+    [focusLat, focusLng, focusZoom]
+  );
+
+  function handleSelectLeafletPin(pinId: string) {
+    if (pinId.startsWith('hh:')) {
+      const code = pinId.slice(3);
+      const hh = householdByCode[code];
+      if (hh) {
+        setSelectedPin({ kind: 'household', item: hh });
+        setHighlightedResCode(null);
+      }
+    } else if (pinId.startsWith('biz:')) {
+      const code = pinId.slice(4);
+      const biz = (data?.businesses || []).find((b) => b.businessCode === code);
+      if (biz) setSelectedPin({ kind: 'business', item: biz });
+    } else if (pinId.startsWith('fac:')) {
+      const id = pinId.slice(4);
+      const fac = (data?.facilities || []).find((f) => f.id === id);
+      if (fac) setSelectedPin({ kind: 'facility', item: fac });
+    }
+  }
+
+  function renderPinDetails(pin: SelectedPin) {
+    return (
+      <div className="max-w-xs p-1 text-[#0F2137] space-y-2">
+        {pin.kind === 'household' && (
+          <>
+            <div>
+              <p className="text-[11px] font-mono text-slate-500">{pin.item.code} · Household</p>
+              <h3 className="font-display font-bold text-sm">{pin.item.lastName} Household</h3>
+              <p className="text-xs text-slate-600 mt-0.5">{pin.item.address}</p>
+              <p className="text-[11px] font-mono text-slate-500 mt-1 tabular-nums">
+                {Number(pin.item.latt).toFixed(6)}, {Number(pin.item.long).toFixed(6)}
+              </p>
+            </div>
+            <div className="border-t border-slate-200 pt-1.5">
+              <p className="text-[11px] font-semibold text-slate-500 mb-1">
+                Members ({(membersByHousehold[pin.item.code] || []).length})
+              </p>
+              <ul className="space-y-0.5 text-xs max-h-32 overflow-y-auto">
+                {(membersByHousehold[pin.item.code] || []).length === 0 ? (
+                  <li className="text-slate-400">No assigned members yet</li>
+                ) : (
+                  (membersByHousehold[pin.item.code] || []).map((m) => (
+                    <li
+                      key={m.code}
+                      className={highlightedResCode === m.code ? 'font-bold text-[#1D4ED8]' : 'text-slate-700'}
+                    >
+                      {m.firstName} {m.lastName}
+                      {m.isPWD ? ' (PWD)' : ''}
+                      {m.isIPMember ? ' (IP)' : ''}
+                    </li>
+                  ))
+                )}
+              </ul>
+            </div>
+            <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200 text-[11px]">
+              <a
+                href={`https://www.google.com/maps?q=${encodeURIComponent(pin.item.latt)},${encodeURIComponent(pin.item.long)}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-[#1D4ED8] font-semibold hover:underline"
+              >
+                Open Google Maps
+                <ExternalLink className="w-3 h-3" />
+              </a>
+              {canEditCoords && (
+                <button
+                  type="button"
+                  onClick={() => setRepinningHousehold(pin.item)}
+                  className="text-slate-600 hover:text-[#0F2137] underline cursor-pointer"
+                >
+                  Move Pin
+                </button>
+              )}
+            </div>
+          </>
+        )}
+
+        {pin.kind === 'business' && (
+          <>
+            <p className="text-[11px] font-mono text-slate-500">
+              {pin.item.businessCode} · {pin.item.categoryName}
+            </p>
+            <h3 className="font-display font-bold text-sm">{pin.item.businessName}</h3>
+            <p className="text-xs text-slate-600">{pin.item.address}</p>
+            <p className="text-xs text-slate-600">Owner: {pin.item.ownerName}</p>
+            <a
+              href={`https://www.google.com/maps?q=${encodeURIComponent(pin.item.latt)},${encodeURIComponent(pin.item.long)}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-[11px] text-[#1D4ED8] font-semibold hover:underline"
+            >
+              Open Google Maps <ExternalLink className="w-3 h-3" />
+            </a>
+          </>
+        )}
+
+        {pin.kind === 'facility' && (
+          <>
+            <p className="text-[11px] font-mono text-slate-500">{pin.item.type}</p>
+            <h3 className="font-display font-bold text-sm">{pin.item.name}</h3>
+            <p className="text-xs text-slate-600">{pin.item.address}</p>
+          </>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-5">
@@ -445,10 +620,28 @@ export function GisModule({
           </div>
         </div>
 
-        {/* Google Maps Platform Interactive Viewport (explicit height prevents 0x0 collapse) */}
+        {/* Interactive Map Viewport (Google Maps primary, OpenStreetMap/Leaflet automatic fallback for localhost) */}
         <div className="lg:col-span-8 bg-white border border-slate-200 rounded-lg overflow-hidden h-[620px] relative">
-          {MAPS_API_KEY ? (
-            <APIProvider apiKey={MAPS_API_KEY} libraries={['marker']} language="en" region="PH">
+          {googleAvailable && (
+            <div className="absolute top-3 right-3 z-[1000]">
+              <button
+                type="button"
+                onClick={() => setPreferOsm((v) => !v)}
+                className="px-2.5 py-1.5 text-[11px] font-semibold text-[#0F2137] bg-white/95 hover:bg-white border border-slate-300 rounded-md shadow-sm cursor-pointer whitespace-nowrap"
+              >
+                {preferOsm ? 'Switch to Google Maps' : 'Switch to OpenStreetMap'}
+              </button>
+            </div>
+          )}
+
+          {useGoogle ? (
+            <APIProvider
+              apiKey={MAPS_API_KEY}
+              libraries={['marker']}
+              language="en"
+              region="PH"
+              onError={() => signalGoogleMapsFailed()}
+            >
               <GoogleMap
                 mapId="DEMO_MAP_ID"
                 defaultCenter={DEFAULT_CENTER}
@@ -473,7 +666,7 @@ export function GisModule({
                     return (
                       <AdvancedMarker
                         key={hh.code}
-                        position={{ lat: hh.latt, lng: hh.long }}
+                        position={{ lat: Number(hh.latt), lng: Number(hh.long) }}
                         title={`${hh.lastName} Household (${hh.code})`}
                         zIndex={isFocused ? 50 : 10}
                         onClick={() => {
@@ -497,7 +690,7 @@ export function GisModule({
                     return (
                       <AdvancedMarker
                         key={biz.businessCode}
-                        position={{ lat: biz.latt, lng: biz.long }}
+                        position={{ lat: Number(biz.latt), lng: Number(biz.long) }}
                         title={biz.businessName}
                         zIndex={isFocused ? 50 : 8}
                         onClick={() => setSelectedPin({ kind: 'business', item: biz })}
@@ -516,7 +709,7 @@ export function GisModule({
                   (data?.facilities || []).map((fac) => (
                     <AdvancedMarker
                       key={fac.id}
-                      position={{ lat: fac.latt, lng: fac.long }}
+                      position={{ lat: Number(fac.latt), lng: Number(fac.long) }}
                       title={fac.name}
                       zIndex={15}
                       onClick={() => setSelectedPin({ kind: 'facility', item: fac })}
@@ -528,113 +721,45 @@ export function GisModule({
                 {selectedPin && (
                   <InfoWindow
                     position={{
-                      lat: selectedPin.item.latt,
-                      lng: selectedPin.item.long,
+                      lat: Number(selectedPin.item.latt),
+                      lng: Number(selectedPin.item.long),
                     }}
                     onCloseClick={() => setSelectedPin(null)}
                   >
-                    <div className="max-w-xs p-1 text-[#0F2137] space-y-2">
-                      {selectedPin.kind === 'household' && (
-                        <>
-                          <div>
-                            <p className="text-[11px] font-mono text-slate-500">{selectedPin.item.code} · Household</p>
-                            <h3 className="font-display font-bold text-sm">{selectedPin.item.lastName} Household</h3>
-                            <p className="text-xs text-slate-600 mt-0.5">{selectedPin.item.address}</p>
-                            <p className="text-[11px] font-mono text-slate-500 mt-1 tabular-nums">
-                              {selectedPin.item.latt.toFixed(6)}, {selectedPin.item.long.toFixed(6)}
-                            </p>
-                          </div>
-                          <div className="border-t border-slate-200 pt-1.5">
-                            <p className="text-[11px] font-semibold text-slate-500 mb-1">
-                              Members ({(membersByHousehold[selectedPin.item.code] || []).length})
-                            </p>
-                            <ul className="space-y-0.5 text-xs">
-                              {(membersByHousehold[selectedPin.item.code] || []).map((m) => (
-                                <li
-                                  key={m.code}
-                                  className={highlightedResCode === m.code ? 'font-bold text-[#1D4ED8]' : 'text-slate-700'}
-                                >
-                                  {m.firstName} {m.lastName}
-                                  {m.isPWD ? ' (PWD)' : ''}
-                                  {m.isIPMember ? ' (IP)' : ''}
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                          <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200 text-[11px]">
-                            <a
-                              href={`https://www.google.com/maps?q=${encodeURIComponent(selectedPin.item.latt)},${encodeURIComponent(selectedPin.item.long)}`}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-[#1D4ED8] font-semibold hover:underline"
-                            >
-                              Open Google Maps
-                              <ExternalLink className="w-3 h-3" />
-                            </a>
-                            {canEditCoords && (
-                              <button
-                                type="button"
-                                onClick={() => setRepinningHousehold(selectedPin.item)}
-                                className="text-slate-600 hover:text-[#0F2137] underline cursor-pointer"
-                              >
-                                Move Pin
-                              </button>
-                            )}
-                          </div>
-                        </>
-                      )}
-
-                      {selectedPin.kind === 'business' && (
-                        <>
-                          <p className="text-[11px] font-mono text-slate-500">
-                            {selectedPin.item.businessCode} · {selectedPin.item.categoryName}
-                          </p>
-                          <h3 className="font-display font-bold text-sm">{selectedPin.item.businessName}</h3>
-                          <p className="text-xs text-slate-600">{selectedPin.item.address}</p>
-                          <p className="text-xs text-slate-600">Owner: {selectedPin.item.ownerName}</p>
-                          <a
-                            href={`https://www.google.com/maps?q=${encodeURIComponent(selectedPin.item.latt)},${encodeURIComponent(selectedPin.item.long)}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 text-[11px] text-[#1D4ED8] font-semibold hover:underline"
-                          >
-                            Open Google Maps <ExternalLink className="w-3 h-3" />
-                          </a>
-                        </>
-                      )}
-
-                      {selectedPin.kind === 'facility' && (
-                        <>
-                          <p className="text-[11px] font-mono text-slate-500">{selectedPin.item.type}</p>
-                          <h3 className="font-display font-bold text-sm">{selectedPin.item.name}</h3>
-                          <p className="text-xs text-slate-600">{selectedPin.item.address}</p>
-                        </>
-                      )}
-                    </div>
+                    {renderPinDetails(selectedPin)}
                   </InfoWindow>
                 )}
               </GoogleMap>
             </APIProvider>
           ) : (
-            <div className="w-full h-full flex flex-col items-center justify-center p-8 text-center bg-slate-50">
-              <MapPin className="w-8 h-8 text-slate-400 mb-3" />
-              <h3 className="font-display text-base font-semibold text-[#0F2137]">
-                Google Maps API Key Required
-              </h3>
-              <p className="text-xs text-slate-600 max-w-md mt-1.5 leading-relaxed">
-                Configure <code className="font-mono">VITE_GOOGLE_MAPS_API_KEY</code> in Secrets to display the interactive map.
-                You can still open any selected household or establishment in Google Maps directly.
-              </p>
+            <div className="w-full h-full relative">
+              <LeafletMapView
+                center={DEFAULT_CENTER}
+                zoom={16}
+                pins={leafletPins}
+                focusTarget={leafletFocusTarget}
+                crosshair={Boolean(repinningHousehold)}
+                onSelectPin={handleSelectLeafletPin}
+                onMapClick={(lat, lng) => {
+                  if (repinningHousehold) {
+                    handleMapClick(lat, lng);
+                  } else {
+                    setSelectedPin(null);
+                  }
+                }}
+              />
               {selectedPin && (
-                <a
-                  href={`https://www.google.com/maps?q=${encodeURIComponent(selectedPin.item.latt)},${encodeURIComponent(selectedPin.item.long)}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#1D4ED8] rounded-md"
-                >
-                  Open Selected Pin ({selectedPin.item.latt.toFixed(4)}, {selectedPin.item.long.toFixed(4)})
-                  <ExternalLink className="w-3.5 h-3.5" />
-                </a>
+                <div className="absolute bottom-4 left-4 z-[1000] bg-white border border-slate-200 rounded-lg shadow-lg p-3.5 max-w-xs w-[calc(100%-2rem)]">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedPin(null)}
+                    className="absolute top-2.5 right-2.5 p-1 text-slate-400 hover:text-[#0F2137] cursor-pointer"
+                    aria-label="Close pin details"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                  <div className="pr-5">{renderPinDetails(selectedPin)}</div>
+                </div>
               )}
             </div>
           )}

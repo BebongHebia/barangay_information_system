@@ -11,17 +11,74 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, calcAge, formatDate, readFileAsDataUrl } from '../lib/api';
+import { useSystemSettings } from '../lib/settings';
 import type {
   AddressRecord,
   EducationRecord,
   Household,
   JobRecord,
   Resident,
+  SystemSettings,
   UserRole,
 } from '../types';
 import { AuthImage } from './AuthImage';
+import { LocationPickerMap } from './LocationPickerMap';
 import { OrgChartModule } from './OrgChartModule';
 import { StaffOfficialsModule } from './StaffOfficialsModule';
+
+function parseHouseholdAddress(address: string, settings: SystemSettings) {
+  const parts = address
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  let bldg_no = '';
+  let barangay = settings.barangayName || 'Barangay San Isidro';
+  let cityMunicipal = settings.municipality || 'Calauan';
+  let Province = settings.province || 'Laguna';
+  const streetParts: string[] = [];
+
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (i === 0) {
+      const blkLotMatch = part.match(/^((?:blk|block)\s*[\w-]+\s*,?\s*(?:lot)\s*[\w-]+)\s+(.+)$/i);
+      const unitNoMatch = part.match(/^((?:no\.?|#|unit|bldg\.?|lot|blk\.?|block)\s*[\w-]+|\d+[\w-]*)\s+(.+)$/i);
+      if (blkLotMatch) {
+        bldg_no = blkLotMatch[1].trim();
+        streetParts.push(blkLotMatch[2].trim());
+      } else if (unitNoMatch && !/^(purok|zone|sitio|phase)\b/i.test(part)) {
+        bldg_no = unitNoMatch[1].trim();
+        streetParts.push(unitNoMatch[2].trim());
+      } else {
+        streetParts.push(part);
+      }
+      continue;
+    }
+
+    if (/^(brgy\.?|barangay)\b/i.test(part)) {
+      barangay = part;
+      if (parts[i + 1]) {
+        cityMunicipal = parts[i + 1];
+        i += 1;
+      }
+      if (parts[i + 1]) {
+        Province = parts[i + 1];
+        i += 1;
+      }
+      continue;
+    }
+
+    streetParts.push(part);
+  }
+
+  return {
+    bldg_no,
+    street_purok: streetParts.join(', ') || address.trim(),
+    barangay,
+    cityMunicipal,
+    Province,
+  };
+}
 
 export type ResidentNavSection =
   | 'residents'
@@ -81,6 +138,7 @@ export function ResidentsModule({
   navSection,
   onChangeNavSection,
 }: ResidentsModuleProps) {
+  const { settings } = useSystemSettings();
   const [tab, setTab] = useState<'residents' | 'households' | 'officials' | 'org-chart'>(
     navSection === 'households'
       ? 'households'
@@ -124,6 +182,7 @@ export function ResidentsModule({
   const [resModalOpen, setResModalOpen] = useState(false);
   const [editingResCode, setEditingResCode] = useState<string | null>(null);
   const [resForm, setResForm] = useState(EMPTY_RESIDENT);
+  const [addressAutoFilledFrom, setAddressAutoFilledFrom] = useState<string | null>(null);
 
   const [detail, setDetail] = useState<ResidentDetailPayload | null>(null);
   const [detailTab, setDetailTab] = useState<'profile' | 'addresses' | 'jobs' | 'education'>('profile');
@@ -215,12 +274,57 @@ export function ResidentsModule({
 
   function openCreateResident(presetHousehold = '') {
     setEditingResCode(null);
-    setResForm({ ...EMPTY_RESIDENT, houseHoldCode: presetHousehold });
+    const baseDefaults = {
+      ...EMPTY_RESIDENT,
+      barangay: settings.barangayName || EMPTY_RESIDENT.barangay,
+      cityMunicipal: settings.municipality || EMPTY_RESIDENT.cityMunicipal,
+      Province: settings.province || EMPTY_RESIDENT.Province,
+      birthPlace: [settings.municipality, settings.province].filter(Boolean).join(', ') || EMPTY_RESIDENT.birthPlace,
+      houseHoldCode: presetHousehold,
+    };
+    const matchedHh = presetHousehold ? households.find((h) => h.code === presetHousehold) : undefined;
+    if (matchedHh && matchedHh.address.trim()) {
+      const parsed = parseHouseholdAddress(matchedHh.address, settings);
+      setResForm({ ...baseDefaults, ...parsed });
+      setAddressAutoFilledFrom(matchedHh.code);
+    } else {
+      setResForm(baseDefaults);
+      setAddressAutoFilledFrom(null);
+    }
     setResModalOpen(true);
+  }
+
+  function handleResidentHouseholdChange(nextHhCode: string) {
+    if (editingResCode) {
+      setResForm((prev) => ({ ...prev, houseHoldCode: nextHhCode }));
+      return;
+    }
+    const matchedHh = nextHhCode ? households.find((h) => h.code === nextHhCode) : undefined;
+    if (matchedHh && matchedHh.address.trim()) {
+      const parsed = parseHouseholdAddress(matchedHh.address, settings);
+      setResForm((prev) => ({ ...prev, houseHoldCode: nextHhCode, ...parsed }));
+      setAddressAutoFilledFrom(matchedHh.code);
+    } else {
+      setResForm((prev) => ({
+        ...prev,
+        houseHoldCode: nextHhCode,
+        ...(addressAutoFilledFrom
+          ? {
+              bldg_no: '',
+              street_purok: '',
+              barangay: settings.barangayName || EMPTY_RESIDENT.barangay,
+              cityMunicipal: settings.municipality || EMPTY_RESIDENT.cityMunicipal,
+              Province: settings.province || EMPTY_RESIDENT.Province,
+            }
+          : {}),
+      }));
+      setAddressAutoFilledFrom(null);
+    }
   }
 
   function openEditResident(r: Resident) {
     setEditingResCode(r.code);
+    setAddressAutoFilledFrom(null);
     setResForm({
       ...EMPTY_RESIDENT,
       firstName: r.firstName,
@@ -273,7 +377,7 @@ export function ResidentsModule({
         isIPMember: resForm.isIPMember,
         resType: resForm.resType,
       };
-      if (!editingResCode && resForm.street_purok.trim()) {
+      if (!editingResCode && (resForm.street_purok.trim() || resForm.bldg_no.trim())) {
         body.initialAddress = {
           bldg_no: resForm.bldg_no,
           street_purok: resForm.street_purok,
@@ -762,7 +866,7 @@ export function ResidentsModule({
                   </div>
                   <p className="text-xs text-slate-600 mt-1">{h.address}</p>
                   <p className="text-xs font-mono text-slate-400 mt-1.5 tabular-nums">
-                    {h.memberCount ?? 0} member{(h.memberCount ?? 0) === 1 ? '' : 's'} · {h.latt.toFixed(4)}, {h.long.toFixed(4)}
+                    {h.memberCount ?? 0} member{(h.memberCount ?? 0) === 1 ? '' : 's'} · {Number(h.latt).toFixed(4)}, {Number(h.long).toFixed(4)}
                   </p>
                 </button>
               );
@@ -782,7 +886,7 @@ export function ResidentsModule({
                     </h2>
                     <p className="text-sm text-slate-600 mt-1">{selectedHousehold.address}</p>
                     <p className="text-xs font-mono text-slate-500 mt-2 tabular-nums">
-                      Lat {selectedHousehold.latt.toFixed(6)} · Lng {selectedHousehold.long.toFixed(6)}
+                      Lat {Number(selectedHousehold.latt).toFixed(6)} · Lng {Number(selectedHousehold.long).toFixed(6)}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1319,10 +1423,10 @@ export function ResidentsModule({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block font-medium text-slate-700 mb-1">Assign Household (Optional)</label>
-                  <select value={resForm.houseHoldCode} onChange={(e) => setResForm({ ...resForm, houseHoldCode: e.target.value })} className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white">
+                  <select value={resForm.houseHoldCode} onChange={(e) => handleResidentHouseholdChange(e.target.value)} className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white">
                     <option value="">None (Assign Later)</option>
                     {households.map((h) => (
-                      <option key={h.code} value={h.code}>{h.code} · {h.lastName}</option>
+                      <option key={h.code} value={h.code}>{h.code} · {h.lastName} — {h.address}</option>
                     ))}
                   </select>
                 </div>
@@ -1352,10 +1456,22 @@ export function ResidentsModule({
 
               {!editingResCode && (
                 <div className="pt-4 border-t border-slate-200 space-y-3">
-                  <p className="font-semibold text-[#0F2137]">Initial Address & Employment (Optional)</p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-semibold text-[#0F2137]">Initial Address &amp; Employment (Optional)</p>
+                    {addressAutoFilledFrom && (
+                      <span className="text-[11px] font-medium text-[#15803D]">
+                        Pre-filled from household {addressAutoFilledFrom} — edit if needed
+                      </span>
+                    )}
+                  </div>
                   <div className="grid grid-cols-3 gap-3">
                     <input placeholder="Bldg / House No." value={resForm.bldg_no} onChange={(e) => setResForm({ ...resForm, bldg_no: e.target.value })} className="px-3 py-2 border border-slate-300 rounded-md" />
                     <input placeholder="Street / Purok" value={resForm.street_purok} onChange={(e) => setResForm({ ...resForm, street_purok: e.target.value })} className="col-span-2 px-3 py-2 border border-slate-300 rounded-md" />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <input placeholder="Barangay" value={resForm.barangay} onChange={(e) => setResForm({ ...resForm, barangay: e.target.value })} className="px-3 py-2 border border-slate-300 rounded-md" />
+                    <input placeholder="City / Municipality" value={resForm.cityMunicipal} onChange={(e) => setResForm({ ...resForm, cityMunicipal: e.target.value })} className="px-3 py-2 border border-slate-300 rounded-md" />
+                    <input placeholder="Province" value={resForm.Province} onChange={(e) => setResForm({ ...resForm, Province: e.target.value })} className="px-3 py-2 border border-slate-300 rounded-md" />
                   </div>
                   <div className="grid grid-cols-2 gap-3">
                     <input placeholder="Current Job Description" value={resForm.jobDescription} onChange={(e) => setResForm({ ...resForm, jobDescription: e.target.value })} className="px-3 py-2 border border-slate-300 rounded-md" />
@@ -1391,8 +1507,8 @@ export function ResidentsModule({
       {/* HOUSEHOLD MODAL */}
       {hhModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4" role="dialog" aria-modal="true">
-          <div className="bg-white border border-slate-200 rounded-lg max-w-md w-full">
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+          <div className="bg-white border border-slate-200 rounded-lg max-w-xl w-full max-h-[90vh] overflow-y-auto">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between sticky top-0 bg-white z-10">
               <h2 className="font-display text-base font-bold text-[#0F2137]">
                 {editingHhCode ? `Edit Household (${editingHhCode})` : 'Create Household'}
               </h2>
@@ -1401,9 +1517,19 @@ export function ResidentsModule({
               </button>
             </div>
             <form onSubmit={saveHousehold} className="p-6 space-y-4 text-xs">
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">Household Family Name *</label>
-                <input required value={hhForm.lastName} onChange={(e) => setHhForm({ ...hhForm, lastName: e.target.value })} className="w-full px-3 py-2 border border-slate-300 rounded-md" placeholder="e.g. Dela Cruz" />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Household Family Name *</label>
+                  <input required value={hhForm.lastName} onChange={(e) => setHhForm({ ...hhForm, lastName: e.target.value })} className="w-full px-3 py-2 border border-slate-300 rounded-md" placeholder="e.g. Dela Cruz" />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Status</label>
+                  <select value={hhForm.status} onChange={(e) => setHhForm({ ...hhForm, status: e.target.value })} className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white">
+                    <option>Active</option>
+                    <option>Relocated</option>
+                    <option>Inactive</option>
+                  </select>
+                </div>
               </div>
               <div>
                 <label className="block font-medium text-slate-700 mb-1">Full Address *</label>
@@ -1412,21 +1538,21 @@ export function ResidentsModule({
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block font-medium text-slate-700 mb-1">Latitude *</label>
-                  <input type="number" step="any" required value={hhForm.latt} onChange={(e) => setHhForm({ ...hhForm, latt: e.target.value })} className="w-full px-3 py-2 font-mono border border-slate-300 rounded-md" />
+                  <input type="number" step="any" min="-90" max="90" required value={hhForm.latt} onChange={(e) => setHhForm({ ...hhForm, latt: e.target.value })} className="w-full px-3 py-2 font-mono border border-slate-300 rounded-md tabular-nums" />
                 </div>
                 <div>
                   <label className="block font-medium text-slate-700 mb-1">Longitude *</label>
-                  <input type="number" step="any" required value={hhForm.long} onChange={(e) => setHhForm({ ...hhForm, long: e.target.value })} className="w-full px-3 py-2 font-mono border border-slate-300 rounded-md" />
+                  <input type="number" step="any" min="-180" max="180" required value={hhForm.long} onChange={(e) => setHhForm({ ...hhForm, long: e.target.value })} className="w-full px-3 py-2 font-mono border border-slate-300 rounded-md tabular-nums" />
                 </div>
               </div>
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">Status</label>
-                <select value={hhForm.status} onChange={(e) => setHhForm({ ...hhForm, status: e.target.value })} className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white">
-                  <option>Active</option>
-                  <option>Relocated</option>
-                  <option>Inactive</option>
-                </select>
-              </div>
+              <LocationPickerMap
+                lat={hhForm.latt}
+                lng={hhForm.long}
+                pinLabel={hhForm.lastName ? `${hhForm.lastName} Household` : 'Household Location'}
+                onChange={(nextLat, nextLng) =>
+                  setHhForm((prev) => ({ ...prev, latt: nextLat, long: nextLng }))
+                }
+              />
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
                 <button type="button" onClick={() => setHhModalOpen(false)} className="px-4 py-2 text-slate-600 cursor-pointer">Cancel</button>
                 <button type="submit" className="px-5 py-2 font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer">

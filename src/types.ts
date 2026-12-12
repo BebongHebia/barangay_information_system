@@ -196,6 +196,15 @@ export interface CedulaRecord {
   cedNo: string;
   resCode: string;
   residentName?: string;
+  residentFullName?: string;
+  residentAddress?: string;
+  sex?: string;
+  bday?: string;
+  birthPlace?: string;
+  civilStatus?: string;
+  citizenship?: string;
+  height?: string;
+  weight?: string;
   amount: number;
   validity: string;
   dateAcquired: string;
